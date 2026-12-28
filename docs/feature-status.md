@@ -65,4 +65,4 @@
 | Retention for location fixes and the event outbox | Partial: outbox pruning and the replay watermark are tested (`TestReplayRespectsRetentionWatermark`); location pruning runs in the same job without its own test |
 | Daily outcome report and CSV export | Tested (`TestReportCountsDeliveries`, Playwright demo flow) |
 | Docker image and Compose stack | Not tested |
-| GitHub Actions workflow | Runs on push; see the Actions tab |
+| GitHub Actions workflow | Tested: API, web and mobile checks plus the Playwright suite against PostgreSQL + PostGIS and Redis service containers |

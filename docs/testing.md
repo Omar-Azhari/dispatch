@@ -49,6 +49,10 @@ npx jest
 - Jest: 62 tests passed across 6 suites (sync engine, realtime client, optimistic overlay, permission fallback, connection banner, image and time helpers).
 - The app has not been run on a device or emulator. See [mobile/README.md](../mobile/README.md) for what that leaves untested.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs the same checks on Ubuntu for every push and pull request: the API job (format, vet, govulncheck, tests against a PostGIS service container, route comparison, build), the web job, the mobile job, and an end-to-end job that builds and seeds the API, runs it against PostgreSQL + PostGIS and Redis containers, and runs the Playwright suite.
+
 ## Not covered
 
 - The Docker image and Compose stack have not been run.

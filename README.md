@@ -1,5 +1,7 @@
 # Dispatch
 
+[![ci](https://github.com/Omar-Azhari/dispatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Omar-Azhari/dispatch/actions/workflows/ci.yml)
+
 Real-time delivery and fleet coordination for a small courier team: a dispatcher console, a driver client that keeps working without signal, and a Go API that keeps both in step.
 
 Everything in this repository is a demo with fictional data. The deliveries, drivers and recipients are synthetic, set around Melbourne. Driver positions come from a simulator unless a driver explicitly chooses device location. Route distances and arrival times are straight-line estimates unless a road router is configured, and the interface labels them as estimates.
