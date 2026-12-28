@@ -1,0 +1,22 @@
+# Local development stack (PostgreSQL cluster, Garnet, built binaries, proof uploads)
+.devstack/
+data/
+
+# Build output and dependencies
+node_modules/
+dist/
+web/test-results/
+web/playwright-report/
+mobile/.expo/
+*.tsbuildinfo
+
+# Environment files with real values
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

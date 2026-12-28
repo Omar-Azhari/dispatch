@@ -1,0 +1,144 @@
+# Continuous integration for the API, the web app and the Expo driver app. Local results of the
+# same commands are in docs/testing.md.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_USER: dispatch
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: dispatch_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dispatch -d dispatch_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      DISPATCH_TEST_DATABASE_URL: postgres://dispatch:ci_only_password@127.0.0.1:5432/dispatch_test?sslmode=disable
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: api/go.mod
+          cache-dependency-path: api/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: go vet ./...
+      - name: Vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: Unit and integration tests (real PostgreSQL + PostGIS)
+        run: go test ./... -count=1 -p 1
+      - name: Route comparison on the fixtures
+        run: go run ./cmd/dispatch-routebench
+      - name: Build
+        run: go build ./cmd/...
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  e2e:
+    runs-on: ubuntu-24.04
+    needs: [api, web]
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_USER: dispatch
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: dispatch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dispatch -d dispatch"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+    env:
+      DATABASE_URL: postgres://dispatch:ci_only_password@127.0.0.1:5432/dispatch?sslmode=disable
+      REDIS_URL: redis://127.0.0.1:6379/0
+      STORAGE_DIR: ${{ runner.temp }}/objects
+      DISPATCH_ADDR: 127.0.0.1:8088
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: api/go.mod
+          cache-dependency-path: api/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Start the API with demo data
+        working-directory: api
+        run: |
+          go build -o "$RUNNER_TEMP/dispatch-api" ./cmd/dispatch-api
+          "$RUNNER_TEMP/dispatch-api" seed
+          "$RUNNER_TEMP/dispatch-api" serve > "$RUNNER_TEMP/api.log" 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8088/readyz && break; sleep 1; done
+      - name: Playwright
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - if: failure()
+        run: cat "$RUNNER_TEMP/api.log"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: web/test-results
+
+  mobile:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx eslint . --max-warnings=0
+      - run: npx jest

@@ -1,0 +1,231 @@
+{
+  "name": "mixed-24",
+  "description": "24 jittered stops with two- to four-hour windows, generated with a fixed seed (20270302). Too large for exhaustive search; compares baseline, nearest neighbour and nearest neighbour + 2-opt.",
+  "timezone": "Australia/Melbourne",
+  "start": {
+    "label": "North Depot (synthetic)",
+    "lat": -37.767,
+    "lng": 144.96
+  },
+  "start_at": "2027-03-02T09:00:00+11:00",
+  "shift_end": "2027-03-02T18:30:00+11:00",
+  "stops": [
+    {
+      "reference": "F4-401",
+      "label": "Abbotsford, synthetic stop",
+      "lat": -37.80673,
+      "lng": 144.99806,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-402",
+      "label": "Brunswick East, synthetic stop",
+      "lat": -37.7704,
+      "lng": 144.9796,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T14:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-403",
+      "label": "Brunswick West, synthetic stop",
+      "lat": -37.76321,
+      "lng": 144.94274,
+      "window_start": "2027-03-02T11:00:00+11:00",
+      "window_end": "2027-03-02T15:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-404",
+      "label": "Coburg, synthetic stop",
+      "lat": -37.74674,
+      "lng": 144.96602,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-405",
+      "label": "Clifton Hill, synthetic stop",
+      "lat": -37.78637,
+      "lng": 144.9911,
+      "window_start": "2027-03-02T11:00:00+11:00",
+      "window_end": "2027-03-02T14:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-406",
+      "label": "Carlton North, synthetic stop",
+      "lat": -37.78601,
+      "lng": 144.96866,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-407",
+      "label": "Collingwood, synthetic stop",
+      "lat": -37.80297,
+      "lng": 144.98622,
+      "window_start": "2027-03-02T13:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-408",
+      "label": "Fitzroy North, synthetic stop",
+      "lat": -37.78326,
+      "lng": 144.98764,
+      "window_start": "2027-03-02T10:00:00+11:00",
+      "window_end": "2027-03-02T12:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-409",
+      "label": "Fitzroy, synthetic stop",
+      "lat": -37.7952,
+      "lng": 144.98183,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T14:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-410",
+      "label": "Kew, synthetic stop",
+      "lat": -37.8022,
+      "lng": 145.0298,
+      "window_start": "2027-03-02T11:00:00+11:00",
+      "window_end": "2027-03-02T15:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-411",
+      "label": "Northcote, synthetic stop",
+      "lat": -37.76881,
+      "lng": 145.00072,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-412",
+      "label": "Preston, synthetic stop",
+      "lat": -37.74112,
+      "lng": 145.00209,
+      "window_start": "2027-03-02T10:00:00+11:00",
+      "window_end": "2027-03-02T14:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-413",
+      "label": "Pascoe Vale South, synthetic stop",
+      "lat": -37.74149,
+      "lng": 144.94789,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-414",
+      "label": "Parkville, synthetic stop",
+      "lat": -37.78342,
+      "lng": 144.95223,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-415",
+      "label": "Richmond, synthetic stop",
+      "lat": -37.81839,
+      "lng": 144.99644,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T11:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-416",
+      "label": "Thornbury, synthetic stop",
+      "lat": -37.7547,
+      "lng": 145.00105,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-417",
+      "label": "Abbotsford, synthetic stop",
+      "lat": -37.80122,
+      "lng": 144.99663,
+      "window_start": "2027-03-02T11:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-418",
+      "label": "Brunswick East, synthetic stop",
+      "lat": -37.77392,
+      "lng": 144.97414,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T12:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-419",
+      "label": "Brunswick West, synthetic stop",
+      "lat": -37.76223,
+      "lng": 144.93828,
+      "window_start": "2027-03-02T11:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-420",
+      "label": "Coburg, synthetic stop",
+      "lat": -37.74304,
+      "lng": 144.96428,
+      "window_start": "2027-03-02T10:00:00+11:00",
+      "window_end": "2027-03-02T13:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-421",
+      "label": "Clifton Hill, synthetic stop",
+      "lat": -37.78957,
+      "lng": 144.99178,
+      "window_start": "2027-03-02T10:00:00+11:00",
+      "window_end": "2027-03-02T12:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-422",
+      "label": "Carlton North, synthetic stop",
+      "lat": -37.78375,
+      "lng": 144.97526,
+      "window_start": "2027-03-02T12:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-423",
+      "label": "Collingwood, synthetic stop",
+      "lat": -37.80004,
+      "lng": 144.98739,
+      "window_start": "2027-03-02T13:00:00+11:00",
+      "window_end": "2027-03-02T16:00:00+11:00",
+      "service_min": 4
+    },
+    {
+      "reference": "F4-424",
+      "label": "Fitzroy North, synthetic stop",
+      "lat": -37.78695,
+      "lng": 144.98823,
+      "window_start": "2027-03-02T14:00:00+11:00",
+      "window_end": "2027-03-02T18:00:00+11:00",
+      "service_min": 4
+    }
+  ],
+  "baseline_order": []
+}

@@ -1,0 +1,87 @@
+{
+  "name": "short-shift-8",
+  "description": "Eight stops, ten-minute service each, but the shift ends at 10:45. Some stops cannot fit and must be returned with a reason.",
+  "timezone": "Australia/Melbourne",
+  "start": {
+    "label": "North Depot (synthetic)",
+    "lat": -37.767,
+    "lng": 144.96
+  },
+  "start_at": "2027-03-02T09:00:00+11:00",
+  "shift_end": "2027-03-02T10:45:00+11:00",
+  "stops": [
+    {
+      "reference": "F3-301",
+      "label": "Collingwood, synthetic stop",
+      "lat": -37.802,
+      "lng": 144.988,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-302",
+      "label": "Coburg, synthetic stop",
+      "lat": -37.744,
+      "lng": 144.964,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-303",
+      "label": "Fitzroy, synthetic stop",
+      "lat": -37.799,
+      "lng": 144.978,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-304",
+      "label": "Thornbury, synthetic stop",
+      "lat": -37.755,
+      "lng": 145.005,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-305",
+      "label": "Parkville, synthetic stop",
+      "lat": -37.785,
+      "lng": 144.95,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-306",
+      "label": "Richmond, synthetic stop",
+      "lat": -37.818,
+      "lng": 145.0,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-307",
+      "label": "Carlton North, synthetic stop",
+      "lat": -37.784,
+      "lng": 144.972,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    },
+    {
+      "reference": "F3-308",
+      "label": "Brunswick West, synthetic stop",
+      "lat": -37.764,
+      "lng": 144.942,
+      "window_start": "2027-03-02T09:00:00+11:00",
+      "window_end": "2027-03-02T17:00:00+11:00",
+      "service_min": 10
+    }
+  ],
+  "baseline_order": []
+}

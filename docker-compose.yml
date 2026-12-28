@@ -1,0 +1,68 @@
+# Local stack: PostgreSQL + PostGIS, Redis and the Dispatch API serving the web dashboard on
+# http://localhost:8088. Not yet tested with Docker; the same components run natively in
+# development (docs/runbook.md).
+#
+#   cp .env.example .env   # then set POSTGRES_PASSWORD
+#   docker compose up --build
+#   docker compose run --rm api seed
+name: dispatch
+
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_USER: dispatch
+      POSTGRES_DB: dispatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dispatch -d dispatch"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    # Not published to the host; the API reaches it on the compose network.
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://dispatch:${POSTGRES_PASSWORD}@db:5432/dispatch?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      DEMO_MODE: ${DEMO_MODE:-true}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8088,http://127.0.0.1:8088}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_TTL: ${SESSION_TTL:-12h}
+      MAX_PROOF_BYTES: ${MAX_PROOF_BYTES:-2097152}
+      LOCATION_RETENTION: ${LOCATION_RETENTION:-168h}
+      EVENT_RETENTION: ${EVENT_RETENTION:-48h}
+      OSRM_URL: ${OSRM_URL:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - objects:/data/objects
+    ports:
+      - "127.0.0.1:8088:8088"
+    healthcheck:
+      test: ["CMD", "/app/dispatch-api", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  db-data:
+  objects:

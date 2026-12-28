@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "outDir": ".live-build",
+    "rootDir": ".",
+    "noEmit": false
+  },
+  "files": ["scripts/liveSyncCheck.ts", "scripts/liveRealtimeCheck.ts"]
+}

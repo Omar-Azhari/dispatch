@@ -1,0 +1,4192 @@
+openapi: 3.1.0
+info:
+  title: Dispatch API
+  version: 0.1.0
+  summary: REST and WebSocket API of the Dispatch delivery-dispatch demo.
+  description: |
+    Dispatch is a delivery-dispatch demo: a dispatcher dashboard, a driver client and this Go API.
+
+    **This document describes a local demo with fictional data.** Workspaces, users, drivers,
+    vehicles, zones, orders, stops and positions are synthetic seed data (for example
+    "Northside Couriers (demo)" and "Bayside Freight (demo)"). Recipients are placeholders.
+    Simulated positions are straight-line movement, not real GPS. Push notifications are simulated.
+
+    **Route distances and ETAs are straight-line estimates unless OSRM is configured.** Route
+    proposals, evaluations and saved plans use great-circle distance multiplied by the workspace
+    detour factor, at the workspace average speed (no road network, no traffic). When the server is
+    started with `OSRM_URL`, an OSRM table service supplies road distances and free-flow durations
+    (still no live traffic). If OSRM fails or times out, the API falls back to the straight-line
+    estimate and says why in `routing_source.fallback`. Driver candidate ranking for an order always
+    uses straight-line geodesic distance (PostGIS), never OSRM. `GET /api/v1/meta` reports the mode.
+
+    ## Authentication
+
+    Sign in with `POST /api/v1/auth/login`.
+
+    * Browser clients (`client` omitted or `"web"`) get an HttpOnly `dispatch_session` cookie
+      (`SameSite=Lax`, `Path=/`, `Secure` when `COOKIE_SECURE=true`) and a `csrf_token` in the body.
+      Every cookie-authenticated request with a method other than GET, HEAD or OPTIONS must send
+      that token in the `X-CSRF-Token` header. When the request carries an `Origin` header it must
+      also be one of `ALLOWED_ORIGINS`. Either failure returns `403 csrf_failed`. `GET /api/v1/me`
+      returns the CSRF token again for cookie sessions.
+    * Native clients (`client: "mobile"`) get a `token` in the body and send it as
+      `Authorization: Bearer <token>`. Bearer requests skip the CSRF check.
+    * A cookie-session token sent as a Bearer token, or a Bearer token sent in the cookie, is
+      ignored: the request is treated as anonymous.
+    * When an `Authorization: Bearer` header is present it is used and the cookie is not read.
+    * Sessions expire after `SESSION_TTL` (default 12 h). Role and membership are re-read on every
+      request.
+
+    ## Roles
+
+    A session belongs to one workspace and has one role: `dispatcher`, `viewer` or `driver`. Each
+    operation lists the roles that may call it (also as `x-roles`, empty for public operations).
+    Another role gets
+    `403 forbidden`. Driver endpoints also need a driver profile linked to the account in the
+    workspace. Every query is scoped to the session's workspace. A driver's id always comes from the
+    session, never from the request.
+
+    ## Errors
+
+    Errors use one JSON envelope (`ErrorEnvelope`):
+    `{"error": {"code", "message", "details"?, "request_id"}}`. Common codes: `invalid_json` (400),
+    `unauthenticated` and `invalid_credentials` (401), `forbidden` and `csrf_failed` (403),
+    `not_found` (404, also for a malformed UUID in the path and for an unknown endpoint under
+    `/api/v1`), `method_not_allowed` (405), `version_conflict`, `invalid_state` and other
+    operation-specific codes (409), `payload_too_large` and `file_too_large` (413),
+    `unsupported_type` (415), `validation_failed` (422, with `details.fields` mapping field to
+    message), `rate_limited` (429), `client_closed` (499, request cancelled by the client) and
+    `internal` (500).
+
+    ## Conventions
+
+    * JSON request bodies are limited to 16 KiB (sync: 256 KiB, locations: 64 KiB); larger bodies
+      return `413 payload_too_large`. Unknown fields return `400 invalid_json`. An operation that
+      reads a JSON body needs one: send `{}` when every field is optional.
+    * Length limits are checked by the server in UTF-8 bytes.
+    * Timestamps are RFC 3339. Dates (`YYYY-MM-DD`) are calendar days in the workspace timezone.
+    * Mutable orders carry a `version`. Changes take `expected_version` and fail with
+      `409 version_conflict` when it is stale.
+    * `X-Request-ID`: a caller value matching `^[A-Za-z0-9._-]{8,64}$` is kept, otherwise one is
+      generated. It is echoed in the response header, the error envelope, audit rows and as
+      `correlation_id` on realtime events caused by the request.
+    * Rate limits (token buckets, held per API process): login has a burst of 10 that refills one
+      every 6 s, counted per client IP and, separately, per email exactly as sent; authenticated
+      requests 30/s per session (burst 120); location ingest 4/s per driver (burst 40). Exceeding
+      one returns `429 rate_limited`, with `Retry-After: 2` except for the per-email login check.
+    * Responses under `/api/` carry `Cache-Control: no-store`. All responses carry
+      `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`
+      and a `Permissions-Policy`.
+    * When `WEB_DIST_DIR` is set, every other path (`/*`, any method) serves the built web app
+      (static files, falling back to `index.html`). That catch-all is not an API and is not listed
+      here.
+servers:
+  - url: http://127.0.0.1:8088
+    description: Default local address (`DISPATCH_ADDR`).
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+tags:
+  - name: System
+    description: Health, readiness, metadata and operations counters.
+  - name: Auth
+    description: Sign-in, sign-out and the current session.
+  - name: Realtime
+    description: WebSocket stream of workspace events.
+  - name: Board
+    description: Live board snapshot for dispatchers and viewers.
+  - name: Orders
+    description: Deliveries (orders), their lifecycle and dispatcher actions.
+  - name: Drivers
+    description: Drivers, availability and driver detail for the dashboard.
+  - name: Routes
+    description: Heuristic single-driver route planning with time windows.
+  - name: Conflicts
+    description: Offline driver actions that no longer fit the server state.
+  - name: Reports
+    description: History (audit log), outcome reports and CSV export.
+  - name: Notifications
+    description: Simulated push notifications.
+  - name: Settings
+    description: Workspace tunables.
+  - name: Simulator
+    description: Demo location simulator.
+  - name: Demo
+    description: Demo-mode utilities.
+  - name: Driver app
+    description: Endpoints for the driver client. The driver is always the caller.
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [System]
+      summary: Liveness probe
+      description: Returns 200 while the process serves HTTP. Not logged. Public.
+      security: []
+      x-roles: []
+      responses:
+        '200':
+          description: The process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /readyz:
+    get:
+      operationId: getReadiness
+      tags: [System]
+      summary: Readiness probe
+      description: |
+        Checks the database (3 s timeout), pending migrations and the realtime broker. Returns 503
+        when the database is unreachable, migrations are pending or the broker is unreachable, so a
+        load balancer drains the instance. Public.
+      security: []
+      x-roles: []
+      responses:
+        '200':
+          description: All dependencies are healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+        '503':
+          description: At least one dependency check failed (`status` is `not_ready`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+  /api/openapi.yaml:
+    get:
+      operationId: getOpenAPIDocument
+      tags: [System]
+      summary: This OpenAPI document
+      description: Returns this document, embedded in the binary at build time. Public.
+      security: []
+      x-roles: []
+      responses:
+        '200':
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /api/v1/meta:
+    get:
+      operationId: getMeta
+      tags: [System]
+      summary: Server metadata
+      description: |
+        Public metadata for clients: demo mode, routing mode, broker, storage, the proof size limit
+        and, in demo mode only, the demo accounts. A session is accepted but not required.
+      security: []
+      x-roles: []
+      responses:
+        '200':
+          description: Server metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meta'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [Auth]
+      summary: Sign in
+      description: |
+        Creates a session in one workspace. Public; no CSRF token is needed.
+
+        * `client: "mobile"` creates a Bearer session and returns `token`.
+        * Any other `client` value (or none) creates a cookie session, sets the `dispatch_session`
+          cookie and returns `csrf_token`.
+        * The email is trimmed and lower-cased. An empty email or password, an email over 254 bytes,
+          a password over 200 bytes, an unknown email, a wrong password and a disabled account all
+          return the same `401 invalid_credentials`.
+        * Without `workspace`, the first membership by workspace name is used.
+      security: []
+      x-roles: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Signed in.
+          headers:
+            Set-Cookie:
+              description: |
+                Cookie sessions only: `dispatch_session=<token>; Path=/; HttpOnly; SameSite=Lax`,
+                expiring with the session, plus `Secure` when `COOKIE_SECURE=true`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Email or password is incorrect (`invalid_credentials`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: |
+            `forbidden`: the account has no workspace access, or is not a member of the requested
+            `workspace`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [Auth]
+      summary: Sign out
+      description: |
+        Revokes the current session and clears the session cookie. No request body.
+        Roles: any authenticated role (dispatcher, viewer, driver).
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher, viewer, driver]
+      responses:
+        '204':
+          description: Signed out.
+          headers:
+            Set-Cookie:
+              description: Clears `dispatch_session` (`Max-Age=0`).
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/me:
+    get:
+      operationId: getMe
+      tags: [Auth]
+      summary: Current session
+      description: |
+        The caller, the session's workspace, all of the user's memberships and, for cookie
+        sessions, the CSRF token. Roles: any authenticated role (dispatcher, viewer, driver).
+      x-roles: [dispatcher, viewer, driver]
+      responses:
+        '200':
+          description: The current session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/realtime:
+    get:
+      operationId: openRealtimeSocket
+      tags: [Realtime]
+      summary: Realtime event stream (WebSocket upgrade)
+      description: |
+        Upgrades to a WebSocket (RFC 6455; send `Connection: Upgrade`, `Upgrade: websocket`).
+        OpenAPI cannot model the frames, so the protocol is described here.
+        Roles: any authenticated role (dispatcher, viewer, driver). A driver account needs a driver
+        profile in the workspace.
+
+        **Before the upgrade.** No session returns `401 unauthenticated`. A driver without a driver
+        profile returns `403 forbidden`. For cookie sessions the `Origin` header is required and
+        must be in `ALLOWED_ORIGINS`, otherwise `403 forbidden` ("Cross-origin WebSocket refused.").
+        These use the JSON error envelope. A request that is not a valid WebSocket handshake gets a
+        plain-text error from the WebSocket library (`426` without the upgrade headers, `400` for a
+        bad `Sec-WebSocket-Version` or key, `403` when an `Origin` matches neither the request host
+        nor `ALLOWED_ORIGINS`).
+
+        **Handshake.** All frames are JSON text messages. Client messages are limited to 4096 bytes.
+
+        1. Within 5 seconds the client sends
+           `{"type":"hello","since":<last applied seq, or null>}`. Anything else closes the socket
+           with 1008 "expected hello".
+        2. The server replies with a welcome:
+           `{"type":"welcome","resume":"fresh"|"replayed"|"resync_required","replayed":<n>,"head_seq":<seq>,"role":"<role>","server_time":"<RFC 3339>","client_id":"<uuid>"}`.
+           * `fresh`: `since` was null. Live events follow from `head_seq`.
+           * `replayed`: the server sends the `replayed` missed events after `since` that this
+             client may see, in sequence order, then live events. `head_seq` is the sequence of the
+             last missed event (the current head when nothing was missed).
+           * `resync_required`: the gap cannot be served (`since` is ahead of the server, older
+             than the retention watermark, or more than 1000 events behind). Reload a snapshot
+             (`GET /api/v1/board` or `GET /api/v1/driver/today`, which both return `head_seq`) and
+             reconnect with that value. Live events still follow on this socket.
+        3. Live events follow. Events already delivered by sequence number are not sent twice.
+
+        **Event messages.** `{"seq"?:<int>,"type":"<type>","at":"<RFC 3339>","correlation_id"?:"<request id>","data":<payload>}`.
+        Durable domain events come from the transactional outbox, carry a per-workspace `seq` and can
+        be replayed. Messages without `seq` are not replayable. Delivery is at least once: ignore a
+        `seq` already applied.
+
+        | type | seq | payload (`data`) | received by |
+        |------|-----|------------------|-------------|
+        | `order.created` | yes | `Order` | dispatchers, viewers |
+        | `order.updated` | yes | `Order` | dispatchers, viewers; drivers concerned (current and previous assignee) |
+        | `order.proof_added` | yes | `{"order_id", "proof": Proof}` | dispatchers, viewers |
+        | `conflict.opened` | yes | `Conflict` | dispatchers, viewers; the driver concerned |
+        | `conflict.updated` | yes | `Conflict` | dispatchers, viewers; the driver concerned |
+        | `driver.updated` | yes | `Driver` | dispatchers, viewers; that driver |
+        | `shift.updated` | yes | `{"driver_id", "shift": Shift, "position_cleared"?: true}` | dispatchers, viewers; that driver |
+        | `route.updated` | yes | `{"driver_id", "plan": RoutePlan}` | dispatchers, viewers; that driver |
+        | `settings.updated` | yes | `Workspace` | dispatchers, viewers |
+        | `driver.locations` | no | array of `Position` (coalesced newest fix per driver; `age_s` 0, `freshness` empty) | dispatchers, viewers |
+        | `notification` | no | `{"id","kind","title","body","order_id","created_at","channel":"simulated_push"}` | the recipient driver; dispatcher and viewer sockets of the workspace also receive it |
+
+        Subscriptions are decided by the server from the session: dispatchers and viewers receive
+        every event of their workspace, drivers only events addressed to them. Drivers receive
+        `order.*` payloads reduced to `id`, `reference`, `status`, `version`, `updated_at` (and
+        `order_id` when present) plus `assigned_to_you`. `driver.locations` batches are ephemeral:
+        they may be dropped under backpressure, and are not delivered while a replay is in progress.
+
+        **Keepalive.** The client may send `{"type":"ping"}`; the server answers `{"type":"pong"}`.
+        Other client messages are ignored. The server sends WebSocket protocol pings every 20 s. For
+        drivers, the open socket marks the driver app online (`app_online`, 45 s presence TTL).
+
+        **Close codes.** 1008 "expected hello"; 4008 "slow consumer: reconnect and resume" (the
+        client could not keep up; reconnect with `since`); 1001 "closing" or "server restarting;
+        reconnect"; 1011 "replay failed".
+      x-roles: [dispatcher, viewer, driver]
+      parameters:
+        - name: Origin
+          in: header
+          required: false
+          description: Required for cookie sessions and must be in `ALLOWED_ORIGINS`.
+          schema:
+            type: string
+      responses:
+        '101':
+          description: Switching Protocols. The WebSocket session described above follows.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: |
+            `forbidden`: driver without a driver profile, or a cookie session without an allowed
+            `Origin`. A plain-text 403 can also come from the WebSocket origin check.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '426':
+          description: Not a WebSocket handshake (plain-text body).
+          content:
+            text/plain:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/board:
+    get:
+      operationId: getBoard
+      tags: [Board]
+      summary: Live board snapshot
+      description: |
+        Everything the live board needs, read in one repeatable-read transaction so that `head_seq`
+        matches the snapshot: resume the realtime stream from it. Orders are open orders
+        (pending, assigned, en route, arrived), orders updated today, and orders whose window starts
+        today (workspace timezone). Conflicts are open conflicts only. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Board snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Board'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders:
+    get:
+      operationId: listOrders
+      tags: [Orders]
+      summary: List orders
+      description: |
+        Filtered, sorted, paged list of the workspace's orders. Ties are broken by `reference`
+        ascending. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - name: status
+          in: query
+          description: Comma-separated order statuses. An unknown status returns 422.
+          schema:
+            type: string
+          example: pending,assigned
+        - name: priority
+          in: query
+          description: Comma-separated priorities. An unknown priority returns 422.
+          schema:
+            type: string
+          example: urgent,priority
+        - name: driver_id
+          in: query
+          description: Only orders currently assigned to this driver. Must be a UUID (422 otherwise).
+          schema:
+            type: string
+            format: uuid
+        - name: unassigned
+          in: query
+          description: When exactly `true`, only orders with no assigned driver. Other values are ignored.
+          schema:
+            type: string
+            examples: ['true']
+        - name: q
+          in: query
+          description: |
+            Case-insensitive substring search over reference and drop-off label. Trimmed; only the
+            first 80 bytes are used.
+          schema:
+            type: string
+        - name: day
+          in: query
+          description: |
+            `YYYY-MM-DD` in the workspace timezone; keeps orders whose window starts on that day.
+            Other formats return 422.
+          schema:
+            type: string
+            pattern: '^\d{4}-\d{2}-\d{2}$'
+        - name: sort
+          in: query
+          description: |
+            Sort key: `window_start` (default), `created_at`, `reference`, `status`, `priority` or
+            `updated_at`. Unknown values fall back to `window_start`. `status` sorts pending,
+            assigned, en_route, arrived, failed, delivered, cancelled; `priority` sorts urgent,
+            priority, standard.
+          schema:
+            type: string
+            default: window_start
+            examples: [updated_at]
+        - name: dir
+          in: query
+          description: '`desc` sorts descending; any other value sorts ascending.'
+          schema:
+            type: string
+            default: asc
+            examples: [desc]
+        - name: page
+          in: query
+          description: 1-based page. Values below 1 or non-integers become 1.
+          schema:
+            type: integer
+            default: 1
+        - name: page_size
+          in: query
+          description: Page size, 1–100. Values outside that range or non-integers become 50.
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: A page of orders.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: createOrder
+      tags: [Orders]
+      summary: Create an order
+      description: |
+        Creates a pending order. The zone is derived from the drop-off point. Without a
+        `reference`, the next `<reference_prefix>-<number>` of the workspace is used.
+        Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreateRequest'
+      responses:
+        '201':
+          description: Order created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: |
+            `validation_failed`. `details.fields` keys: `reference` (shape, or already in use),
+            `priority`, `dropoff`, `dropoff.label`, `dropoff.coordinates`, `window`,
+            `service_minutes`, `notes`, `recipient_placeholder`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      operationId: getOrder
+      tags: [Orders]
+      summary: Order detail
+      description: |
+        The order with its timeline, assignments, proofs, conflicts, the latest 100 audit entries and
+        the actions the caller may take now (all false for viewers). Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Order detail.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    patch:
+      operationId: updateOrder
+      tags: [Orders]
+      summary: Edit an order
+      description: |
+        Changes the fields that are present. `expected_version` is required. Terminal orders
+        (delivered, failed, cancelled) cannot be edited. `dropoff`, `window` and `service_minutes`
+        may only be sent while the order is pending or assigned. When nothing differs, the order is
+        returned unchanged and its version does not move. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderUpdateRequest'
+      responses:
+        '200':
+          description: The order after the edit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            `version_conflict` (details `current_version` and `order`), or `invalid_state` (terminal
+            order, or stop fields sent once the driver is en route or arrived).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: |
+            `validation_failed`: `expected_version` missing, `reference` present (immutable), or a
+            field rule broken (same rules as create).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/candidates:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      operationId: listOrderCandidates
+      tags: [Orders]
+      summary: Rank drivers for an order
+      description: |
+        Ranks every driver of the workspace: eligible drivers first, then by straight-line geodesic
+        distance (PostGIS, WGS84) to the drop-off from the latest position when it is fresher than
+        `stale_after_s`, otherwise from the shift start; drivers without a distance last; ties by
+        active workload. Not a road distance, even when OSRM is configured. Roles: dispatcher,
+        viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Ranked candidates.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/assign:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      operationId: assignOrder
+      tags: [Orders]
+      summary: Assign or reassign an order
+      description: |
+        Assigns a pending order, or reassigns an assigned or en-route order to another driver.
+        Reassigning an en-route order needs a `reason`. The driver must be eligible: not off duty or
+        on break, and with an active or upcoming shift that overlaps the delivery window. Queues a
+        simulated notification to the new driver (and to the previous driver on reassignment).
+        Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignRequest'
+      responses:
+        '200':
+          description: The order after assignment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '`not_found`: order or driver not found in the workspace.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: |
+            `version_conflict` (details `current_version` and `order`, or no details when the row
+            changed during the update), `already_assigned` (same driver), `invalid_state` (status
+            not pending, assigned or en route), `driver_ineligible` (details `eligibility`), or
+            `concurrent_assignment`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: |
+            `validation_failed`: `expected_version` missing, `driver_id` not a UUID, `reason` over
+            300 bytes, or `reason` missing when reassigning an en-route order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/unassign:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      operationId: unassignOrder
+      tags: [Orders]
+      summary: Unassign an order
+      description: |
+        Returns an assigned order to pending and notifies the driver (simulated). Only allowed while
+        the order is `assigned`. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionedRequest'
+      responses:
+        '200':
+          description: The order after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/StateConflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      operationId: cancelOrder
+      tags: [Orders]
+      summary: Cancel an order
+      description: |
+        Cancels any non-terminal order. `reason` must be a cancel reason; `other` also needs a
+        `note`. Notifies the assigned driver, if any (simulated). Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelRequest'
+      responses:
+        '200':
+          description: The cancelled order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/StateConflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/requeue:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      operationId: requeueOrder
+      tags: [Orders]
+      summary: Requeue a failed order
+      description: |
+        Returns a failed order to pending for another attempt: increments `attempt` and clears the
+        driver, failure fields and `arrived_at`. Only allowed while the order is `failed`.
+        Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionedRequest'
+      responses:
+        '200':
+          description: The requeued order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/StateConflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/orders/{id}/proofs/{proofId}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/ProofId'
+    get:
+      operationId: getProofImage
+      tags: [Orders]
+      summary: Download a proof image
+      description: |
+        Streams a proof-of-delivery image with its stored content type. Served with
+        `Cache-Control: private, no-store`, `Content-Disposition: inline` and
+        `Content-Security-Policy: default-src 'none'; sandbox`. Roles: dispatcher, viewer, driver.
+        Dispatchers and viewers may read any proof in the workspace; drivers only proofs on orders
+        currently assigned to them (otherwise 404).
+      x-roles: [dispatcher, viewer, driver]
+      responses:
+        '200':
+          description: The image bytes.
+          content:
+            image/png:
+              schema:
+                type: string
+                contentMediaType: image/png
+            image/jpeg:
+              schema:
+                type: string
+                contentMediaType: image/jpeg
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/drivers:
+    get:
+      operationId: listDrivers
+      tags: [Drivers]
+      summary: List drivers
+      description: |
+        All drivers of the workspace by display name, with vehicle, current or next shift, latest
+        position, today's workload and app presence. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Drivers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriverList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/drivers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DriverId'
+    get:
+      operationId: getDriver
+      tags: [Drivers]
+      summary: Driver detail
+      description: |
+        The driver, today's orders (open, or updated since the start of the local day), the active
+        route plan, the last 10 shifts and the last 20 sync attempts. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Driver detail.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriverDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    patch:
+      operationId: setDriverAvailability
+      tags: [Drivers]
+      summary: Set driver availability
+      description: 'Sets `availability`. Roles: dispatcher.'
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AvailabilityRequest'
+      responses:
+        '200':
+          description: The driver after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Driver'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/drivers/{id}/routes:
+    parameters:
+      - $ref: '#/components/parameters/DriverId'
+    get:
+      operationId: listDriverRoutePlans
+      tags: [Routes]
+      summary: Route plan history
+      description: |
+        The driver's last 20 saved plan versions, newest first, in summary form: `stops` and
+        `unassigned` are empty arrays, `assumptions` and `comparison` are null, `stale` is false,
+        and `routing_source` holds `kind` plus the `stops` and `unassigned` counts.
+        Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Plan versions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutePlanList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: saveDriverRoutePlan
+      tags: [Routes]
+      summary: Save a route plan
+      description: |
+        Stores a new plan version from an ordered list of the driver's active orders and supersedes
+        the previous active plan. Active orders left out are listed in `unassigned` with code
+        `left_out`. The schedule uses the current start position and time. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveRouteRequest'
+      responses:
+        '200':
+          description: The saved, now active plan. `routing_source` is the full routing source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutePlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NoShift'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: |
+            `validation_failed`: `origin` not `proposed` or `manual`, `order_ids` empty, an id that is
+            not an active order of this driver, or a duplicate id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/drivers/{id}/routes/propose:
+    parameters:
+      - $ref: '#/components/parameters/DriverId'
+    post:
+      operationId: proposeDriverRoute
+      tags: [Routes]
+      summary: Propose a route
+      description: |
+        Computes a heuristic plan (nearest neighbour, 2-opt, insertion repair; not guaranteed
+        optimal) for the driver's active orders and compares it with the current order (the saved
+        plan's order, with new stops appended, or assignment order). An en-route or arrived stop
+        stays first. Nothing is saved. No request body. Roles: dispatcher, viewer.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - $ref: '#/components/parameters/StartAt'
+      responses:
+        '200':
+          description: Baseline and proposed plans.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RouteProposal'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NoShift'
+        '422':
+          description: '`validation_failed`: `start_at` is not RFC 3339.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/drivers/{id}/routes/evaluate:
+    parameters:
+      - $ref: '#/components/parameters/DriverId'
+    post:
+      operationId: evaluateDriverRoute
+      tags: [Routes]
+      summary: Evaluate a manual stop order
+      description: |
+        Scores a manual order of the driver's active orders without dropping any stop: lateness and
+        shift overrun are reported instead. Active orders not listed appear in `unassigned` with code
+        `left_out`. Nothing is saved. Roles: dispatcher, viewer.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher, viewer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluateRouteRequest'
+      responses:
+        '200':
+          description: The evaluated plan (`algorithm` is `manual`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanVariant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NoShift'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: |
+            `validation_failed`: an id that is not an active order of this driver, a duplicate id, or
+            the stop the driver is already travelling to is not first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/conflicts:
+    get:
+      operationId: listConflicts
+      tags: [Conflicts]
+      summary: List sync conflicts
+      description: |
+        Conflicts of the workspace, newest first, at most 200. Open (unresolved) conflicts only,
+        unless `status=all`. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - name: status
+          in: query
+          description: '`all` includes resolved conflicts; any other value (or none) lists open conflicts only.'
+          schema:
+            type: string
+            examples: [all]
+      responses:
+        '200':
+          description: Conflicts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/conflicts/{id}/resolve:
+    parameters:
+      - $ref: '#/components/parameters/ConflictId'
+    post:
+      operationId: resolveConflict
+      tags: [Conflicts]
+      summary: Resolve a conflict
+      description: |
+        Closes a conflict with an explicit, audited decision. Nothing is resolved automatically.
+
+        * `dismiss` keeps the server state.
+        * `apply_driver_action` accepts the driver's offline outcome: the order is handed back to
+          that driver and the attempted terminal status (`delivered` or `failed`) is applied with the
+          time the driver recorded. A failed outcome without a reason gets `failure_reason`
+          `other`. Only possible while `can_apply` is true.
+
+        Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveConflictRequest'
+      responses:
+        '200':
+          description: The resolved conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conflict'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`already_resolved`, or `cannot_apply` (the order was closed by another outcome).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/history:
+    get:
+      operationId: listHistory
+      tags: [Reports]
+      summary: Audit history
+      description: |
+        The workspace audit log, newest first, with keyset pagination on `id`. Pass `next_before`
+        from the previous page as `before`. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - name: action
+          in: query
+          description: |
+            Action prefix, matched with SQL `LIKE '<action>%'` (for example `order.` or
+            `order.assigned`). At most 40 bytes, otherwise 422.
+          schema:
+            type: string
+            maxLength: 40
+        - name: before
+          in: query
+          description: Only entries with `id` below this value. Non-integers are ignored.
+          schema:
+            type: integer
+            format: int64
+        - name: limit
+          in: query
+          description: Page size, 1–200. Values outside that range or non-integers become 50.
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: A page of audit entries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: '`validation_failed` without details: `action` is longer than 40 bytes.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/reports/summary:
+    get:
+      operationId: getReportSummary
+      tags: [Reports]
+      summary: Outcome report
+      description: |
+        Aggregates delivered, failed and cancelled orders by the local day they reached that state,
+        with on-time rate, failure reasons, per-driver statistics and conflict count. `definitions`
+        explains each figure. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - $ref: '#/components/parameters/ReportFrom'
+        - $ref: '#/components/parameters/ReportTo'
+      responses:
+        '200':
+          description: The report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ReportRangeInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/reports/orders.csv:
+    get:
+      operationId: exportOrdersCsv
+      tags: [Reports]
+      summary: Export terminal orders as CSV
+      description: |
+        Delivered, failed and cancelled orders that reached that state in the range, oldest first.
+        Columns: `reference`, `status`, `priority`, `dropoff_label`, `lat`, `lng` (5 decimals),
+        `window_start_local`, `window_end_local`, `completed_at_local` (RFC 3339 in the workspace
+        timezone), `on_time` (`true`, `false` or empty), `driver`, `failure_reason`,
+        `cancel_reason`, `attempt`. Values that start with `=`, `+`, `-`, `@`, tab or carriage
+        return in `reference`, `dropoff_label` and `driver` are prefixed with an apostrophe.
+        Errors are returned as JSON. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      parameters:
+        - $ref: '#/components/parameters/ReportFrom'
+        - $ref: '#/components/parameters/ReportTo'
+      responses:
+        '200':
+          description: CSV file.
+          headers:
+            Content-Disposition:
+              description: |
+                `attachment; filename="dispatch-orders-<from>-to-<to>.csv"`, built from the raw query
+                values with everything except digits and hyphens removed (`range` when empty).
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ReportRangeInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/notifications/log:
+    get:
+      operationId: listNotificationLog
+      tags: [Notifications]
+      summary: Simulated push log
+      description: |
+        The latest 50 simulated push notifications of the workspace, including retries and
+        failures. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Notification log.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationLog'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/settings:
+    patch:
+      operationId: updateSettings
+      tags: [Settings]
+      summary: Update workspace settings
+      description: |
+        Changes the settings that are present. `live_within_s` and `reference_prefix` cannot be
+        changed here. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettingsUpdateRequest'
+      responses:
+        '200':
+          description: The workspace with its new settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/simulator:
+    get:
+      operationId: getSimulatorStatus
+      tags: [Simulator]
+      summary: Simulator status
+      description: 'The location simulator run of this workspace in this API process. Roles: dispatcher, viewer.'
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Simulator status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimStatus'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/simulator/start:
+    post:
+      operationId: startSimulator
+      tags: [Simulator]
+      summary: Start the location simulator
+      description: |
+        Demo mode only. Replaces any running run in the workspace. Each tick moves every driver
+        whose active shift uses `simulated` location mode (at most 50) in a straight line towards
+        the next stop at 30 km/h × `speed_multiplier`, and submits the fix through the same
+        ingestion path as a device. With `chaos`, some ticks also resend the previous fix or send a
+        late fix, to exercise dedupe and ordering. The simulator never changes order status.
+        Runs stop after `duration_min`. State is held in this API process. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimConfig'
+      responses:
+        '200':
+          description: Status of the new run.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` (role, or not in demo mode) or `csrf_failed`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/simulator/stop:
+    post:
+      operationId: stopSimulator
+      tags: [Simulator]
+      summary: Stop the location simulator
+      description: 'Stops the workspace''s run, if any. No request body. Roles: dispatcher.'
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      responses:
+        '200':
+          description: Simulator status after stopping.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimStatus'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/ops:
+    get:
+      operationId: getOpsStats
+      tags: [System]
+      summary: Operations counters
+      description: |
+        Process-local counters for the realtime hub, outbox relay, notification worker and
+        retention job. Roles: dispatcher, viewer.
+      x-roles: [dispatcher, viewer]
+      responses:
+        '200':
+          description: Counters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsStats'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/demo/reset:
+    post:
+      operationId: resetDemo
+      tags: [Demo]
+      summary: Reset demo data
+      description: |
+        Demo mode only. Destructive: stops every simulator run, then re-seeds the database. It
+        truncates orders, assignments, timelines, sync records, conflicts, positions, route plans,
+        proofs, notifications, the audit log, shifts, zones, drivers and vehicles for all
+        workspaces, deletes all realtime outbox events, and restores the demo workspaces, users and
+        memberships. No request body. Roles: dispatcher.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [dispatcher]
+      responses:
+        '200':
+          description: Data reset.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: reset
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` (role, or not in demo mode) or `csrf_failed`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/today:
+    get:
+      operationId: getDriverToday
+      tags: [Driver app]
+      summary: The calling driver's day
+      description: |
+        The calling driver's profile, current or next shift, orders (open, or updated since the
+        start of the local day), active route plan, open unacknowledged conflicts and the failure
+        reasons to choose from. Read in one repeatable-read transaction: resume the realtime stream
+        from `head_seq`. Roles: driver.
+      x-roles: [driver]
+      responses:
+        '200':
+          description: The driver's day.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriverToday'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/shift/start:
+    post:
+      operationId: startShift
+      tags: [Driver app]
+      summary: Start the shift
+      description: |
+        Activates the driver's next scheduled shift that has not ended, recording the location mode
+        and consent. The shift may start at most two hours early. An already active shift is
+        returned unchanged. Location fixes are accepted only during an active, consented shift.
+        Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartShiftRequest'
+      responses:
+        '200':
+          description: The active shift.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shift'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: '`no_shift` (nothing scheduled to start) or `shift_not_open` (starts more than two hours from now).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: '`validation_failed`: `location_mode` not `simulated` or `device`, or `consent` not true.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/shift/end:
+    post:
+      operationId: endShift
+      tags: [Driver app]
+      summary: End the shift
+      description: |
+        Ends the active shift and removes the driver's live position from the board. Location
+        history is kept for the retention period (`LOCATION_RETENTION`, default 7 days). No request
+        body. Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      responses:
+        '200':
+          description: The ended shift.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shift'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: '`no_active_shift`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/sync:
+    post:
+      operationId: syncDriverEvents
+      tags: [Driver app]
+      summary: Sync queued status changes
+      description: |
+        Applies the driver's queued status changes in order. Each event is idempotent by
+        `client_event_id` (unique per workspace): replaying one returns the stored result with
+        `outcome: duplicate` and `original_outcome`. An intent that no longer fits the server state
+        is recorded as a conflict for dispatcher review and never applied.
+
+        Per-event `outcome`:
+
+        * `applied`: the change was made, or the order was already in `to_status` (`noop: true`).
+        * `duplicate`: replay of an earlier `applied`, `conflict` or `rejected` result. The stored
+          `order`, `conflict` and `error` are returned again.
+        * `conflict`: `conflict.reason` is `cancelled` (cancelled by dispatch), `reassigned`
+          (assigned to another driver) or `invalid_transition` (the move is not allowed from the
+          server status).
+        * `rejected`: the event is invalid (`error` explains). Stored, so a replay returns
+          `duplicate` with `original_outcome: rejected`; an invalid `client_event_id` or an id owned
+          by another driver is not stored. An order that was never assigned to this driver is
+          rejected as `not_found`.
+        * `retry`: not stored; resend later. `error.code` is `temporary` (server error),
+          `no_active_shift` (start the shift first) or `blocked_by_earlier_event` (an earlier event
+          for the same order in this batch must be retried first).
+
+        Rules: `client_event_id` must match `^[A-Za-z0-9_-]{8,64}$`; `occurred_at` is required, at
+        most 5 minutes in the future and at most 48 hours old; drivers may only move assigned →
+        en_route, en_route → arrived or failed, arrived → delivered or failed; `failed` needs a
+        failure `reason`, and `other` also needs a `note`; `note` at most 500 bytes;
+        `confirmation` at most 2048 bytes. Each request also records a sync attempt (see driver
+        detail `sync_log`). Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncRequest'
+      responses:
+        '200':
+          description: One result per event, in request order, plus counters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: '`validation_failed`: `events` empty or more than 100, or `device_id` invalid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/locations:
+    post:
+      operationId: ingestDriverLocations
+      tags: [Driver app]
+      summary: Upload location fixes
+      description: |
+        Stores a batch of position fixes for the calling driver during an active, consented shift.
+        The shift and driver come from the session. Event ids are unique per driver, so a resent
+        batch is stored once. History keeps every accepted fix; the newest-position projection only
+        moves forward in `recorded_at`, so late fixes never move the pin back. Dispatchers receive
+        coalesced `driver.locations` realtime batches. Rejected fixes are reported per event; the
+        request still succeeds. Rate limit: 4 requests/s per driver (burst 40), on top of the
+        session limit. Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocationBatchRequest'
+      responses:
+        '200':
+          description: Ingest result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocationResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: '`no_active_shift`: no active shift with location consent.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: '`validation_failed`: `events` empty or more than 50.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/orders/{id}/proofs:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      operationId: uploadProof
+      tags: [Driver app]
+      summary: Upload a proof-of-delivery image
+      description: |
+        Attaches a PNG or JPEG image to an order assigned to the calling driver, once the order is
+        arrived, delivered or failed. The content type is sniffed from the bytes; the client's
+        header is ignored. The image may be at most `MAX_PROOF_BYTES` (default 2097152 bytes; see
+        `max_proof_bytes` in `GET /api/v1/meta`) and the whole request at most `MAX_PROOF_BYTES` +
+        64 KiB. Idempotent by `client_event_id`: a replay returns the earlier proof with
+        `created: false` and status 200. Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ProofUploadForm'
+            encoding:
+              file:
+                contentType: image/png, image/jpeg
+      responses:
+        '200':
+          description: 'Replay of an earlier upload (`created: false`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProofUploadResponse'
+        '201':
+          description: 'Proof stored (`created: true`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProofUploadResponse'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '`not_found`: no such order, or it is not assigned to the calling driver.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: '`invalid_state`: the order is not arrived, delivered or failed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          description: |
+            `file_too_large`: the image is over `MAX_PROOF_BYTES`, or the request body is too large (a body that is not multipart/form-data returns `400 invalid_upload`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '415':
+          description: '`unsupported_type`: the bytes are not PNG or JPEG.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          description: |
+            `validation_failed`: `file` missing or empty, `kind` not `photo` or `signature`, or
+            `client_event_id` invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/conflicts/{id}/ack:
+    parameters:
+      - $ref: '#/components/parameters/ConflictId'
+    post:
+      operationId: acknowledgeConflict
+      tags: [Driver app]
+      summary: Acknowledge a conflict
+      description: |
+        Records that the driver reviewed one of their conflicts, with an optional note for
+        dispatch. Does not change the order. The first acknowledgement time is kept; an empty note
+        keeps the previous note. Roles: driver.
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AckConflictRequest'
+      responses:
+        '200':
+          description: The conflict after acknowledgement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conflict'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '`not_found`: no such conflict for the calling driver.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/notifications:
+    get:
+      operationId: listDriverNotifications
+      tags: [Driver app]
+      summary: The calling driver's notifications
+      description: 'The latest 30 delivered simulated push notifications to the calling driver. Roles: driver.'
+      x-roles: [driver]
+      responses:
+        '200':
+          description: Notifications.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriverNotificationList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/v1/driver/notifications/read:
+    post:
+      operationId: markDriverNotificationsRead
+      tags: [Driver app]
+      summary: Mark all notifications read
+      description: 'Sets `read_at` on every unread notification of the calling driver. No request body. Roles: driver.'
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      x-roles: [driver]
+      responses:
+        '204':
+          description: Marked read.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: dispatch_session
+      description: |
+        Browser session cookie set by `POST /api/v1/auth/login` (any `client` other than
+        `mobile`). Unsafe methods also need `csrfHeader`.
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: |
+        Per-session CSRF token for cookie sessions, from the login response or `GET /api/v1/me`.
+        Required on every cookie-authenticated request whose method is not GET, HEAD or OPTIONS.
+        Not used with Bearer tokens.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Opaque session token returned as `token` by `POST /api/v1/auth/login` with
+        `client: "mobile"`.
+  parameters:
+    OrderId:
+      name: id
+      in: path
+      required: true
+      description: Order id. A value that is not a UUID returns 404.
+      schema:
+        type: string
+        format: uuid
+    DriverId:
+      name: id
+      in: path
+      required: true
+      description: Driver id. A value that is not a UUID returns 404.
+      schema:
+        type: string
+        format: uuid
+    ConflictId:
+      name: id
+      in: path
+      required: true
+      description: Conflict id. A value that is not a UUID returns 404.
+      schema:
+        type: string
+        format: uuid
+    ProofId:
+      name: proofId
+      in: path
+      required: true
+      description: Proof id. A value that is not a UUID returns 404.
+      schema:
+        type: string
+        format: uuid
+    StartAt:
+      name: start_at
+      in: query
+      required: false
+      description: |
+        Plan start time (RFC 3339). Default: now, or the shift start when that is later.
+      schema:
+        type: string
+        format: date-time
+    ReportFrom:
+      name: from
+      in: query
+      required: false
+      description: First day (`YYYY-MM-DD`, workspace timezone). Default 6 days before today.
+      schema:
+        type: string
+        pattern: '^\d{4}-\d{2}-\d{2}$'
+    ReportTo:
+      name: to
+      in: query
+      required: false
+      description: |
+        Last day, inclusive (`YYYY-MM-DD`, workspace timezone). Default today. `to` must not be
+        before `from`, and `to` may be at most 92 days after `from`.
+      schema:
+        type: string
+        pattern: '^\d{4}-\d{2}-\d{2}$'
+  responses:
+    BadRequest:
+      description: '`invalid_json`: the body is not valid JSON for this endpoint, is empty, or has unknown fields.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Unauthenticated:
+      description: '`unauthenticated`: no valid session.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Forbidden:
+      description: |
+        `forbidden`: the role (or missing driver profile) cannot use this endpoint, or
+        `csrf_failed`: a cookie session sent an unsafe request without a valid `X-CSRF-Token` or
+        from an origin not in `ALLOWED_ORIGINS`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NotFound:
+      description: '`not_found`: the resource does not exist in the caller''s workspace.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    StateConflict:
+      description: |
+        `version_conflict` (details `current_version` and `order`) or `invalid_state` (the action
+        is not allowed in the order's current status).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NoShift:
+      description: '`no_shift`: the driver has no active or upcoming shift to plan.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ValidationFailed:
+      description: '`validation_failed`: `details.fields` maps each invalid field to a message.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ReportRangeInvalid:
+      description: |
+        `validation_failed`: a date is not `YYYY-MM-DD`, `to` is before `from`, or the range is
+        longer than 92 days.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    PayloadTooLarge:
+      description: '`payload_too_large`: the request body is over the limit for this endpoint.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    RateLimited:
+      description: '`rate_limited`: too many requests.'
+      headers:
+        Retry-After:
+          description: Seconds to wait (`2`). Not set by the per-email login check.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    InternalError:
+      description: '`internal`: unexpected server error. Quote the request id.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+  schemas:
+    # ---- shared ----
+    ErrorEnvelope:
+      type: object
+      description: Error envelope used by every JSON error response.
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable code (see the API description for the list).
+              examples: [validation_failed]
+            message:
+              type: string
+              description: Human-readable message.
+            details:
+              type: object
+              description: |
+                Present for some codes. `validation_failed`: `fields` (field → message).
+                `version_conflict`: `current_version` (integer) and `order` (Order).
+                `driver_ineligible`: `eligibility` (Eligibility).
+              additionalProperties: true
+            request_id:
+              type: string
+              description: The request's `X-Request-ID`.
+    ResultError:
+      type: object
+      description: Error embedded in a per-event sync result (same fields as the envelope's `error`, without `request_id`).
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            For example `validation_failed`, `not_found`, `forbidden`, `invalid_event_id`,
+            `temporary`, `no_active_shift` or `blocked_by_earlier_event`.
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+    Role:
+      type: string
+      enum: [dispatcher, viewer, driver]
+    OrderStatus:
+      type: string
+      description: |
+        Order lifecycle. Dispatchers: assign pending; reassign assigned or en_route; unassign
+        assigned; cancel any non-terminal; requeue failed. Drivers: assigned → en_route →
+        arrived → delivered, and en_route or arrived → failed. delivered, failed and cancelled are
+        terminal.
+      enum: [pending, assigned, en_route, arrived, delivered, failed, cancelled]
+    Priority:
+      type: string
+      enum: [standard, priority, urgent]
+    FailureReason:
+      type: string
+      enum: [recipient_unavailable, access_issue, address_issue, refused, damaged, unsafe_location, vehicle_issue, other]
+    CancelReason:
+      type: string
+      enum: [customer_request, duplicate, address_invalid, stock_issue, other]
+    Availability:
+      type: string
+      enum: [available, on_break, off_duty]
+    LocationMode:
+      type: string
+      enum: [simulated, device]
+    Timestamp:
+      type: string
+      format: date-time
+    NullableTimestamp:
+      type: [string, 'null']
+      format: date-time
+    # ---- system ----
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        checks:
+          type: object
+          required: [database, broker, outbox_relay_leader]
+          properties:
+            database:
+              type: string
+              description: '`ok` or `error: <message>`.'
+            migrations:
+              description: |
+                `ok`, or `{"pending": [...]}` when migrations are pending or cannot be read
+                (`pending` may then be null). Absent when the database check failed.
+              oneOf:
+                - type: string
+                  const: ok
+                - type: object
+                  required: [pending]
+                  properties:
+                    pending:
+                      type: [array, 'null']
+                      items:
+                        type: string
+            broker:
+              type: string
+              description: '`<broker> ok` or `<broker> error: <message>`, where broker is `memory` or `redis`.'
+            outbox_relay_leader:
+              type: boolean
+              description: Whether this instance currently publishes the outbox.
+    Meta:
+      type: object
+      required: [demo_mode, routing, broker, storage, max_proof_bytes, demo_accounts]
+      properties:
+        demo_mode:
+          type: boolean
+        routing:
+          type: string
+          enum: ['straight-line estimate', 'osrm (opt-in) with straight-line fallback']
+        broker:
+          type: string
+          enum: [memory, redis]
+        storage:
+          type: string
+          examples: [local_filesystem]
+        max_proof_bytes:
+          type: integer
+          description: Largest accepted proof image in bytes (`MAX_PROOF_BYTES`, 1–2097152, default 2097152).
+        demo_accounts:
+          type: [array, 'null']
+          description: Demo sign-in accounts (fictional); null outside demo mode.
+          items:
+            type: object
+            required: [email, role, workspace]
+            properties:
+              email:
+                type: string
+              role:
+                $ref: '#/components/schemas/Role'
+              workspace:
+                type: string
+    OpsStats:
+      type: object
+      required: [hub, relay, notifications, retention, broker]
+      properties:
+        hub:
+          type: object
+          required: [clients, delivered, dropped_ephemeral, slow_disconnects, broker_events, last_broker_event_unix_ms]
+          properties:
+            clients:
+              type: integer
+            delivered:
+              type: integer
+            dropped_ephemeral:
+              type: integer
+            slow_disconnects:
+              type: integer
+            broker_events:
+              type: integer
+            last_broker_event_unix_ms:
+              type: integer
+        relay:
+          type: object
+          required: [leader, published, errors, last_error, last_lag_ms]
+          properties:
+            leader:
+              type: boolean
+            published:
+              type: integer
+            errors:
+              type: integer
+            last_error:
+              type: string
+            last_lag_ms:
+              type: integer
+        notifications:
+          type: object
+          required: [delivered, retried, failed]
+          properties:
+            delivered:
+              type: integer
+            retried:
+              type: integer
+            failed:
+              type: integer
+        retention:
+          type: object
+          required: [deleted_rows, last_run_unix]
+          properties:
+            deleted_rows:
+              type: integer
+            last_run_unix:
+              type: integer
+        broker:
+          type: string
+          enum: [memory, redis]
+    # ---- auth ----
+    Principal:
+      type: object
+      required: [user_id, email, display_name, workspace_id, role]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        display_name:
+          type: string
+        workspace_id:
+          type: string
+          format: uuid
+        role:
+          $ref: '#/components/schemas/Role'
+        driver_id:
+          type: string
+          format: uuid
+          description: Present only for the driver role when the account has a driver profile.
+    Membership:
+      type: object
+      required: [workspace_id, workspace_slug, workspace_name, role]
+      properties:
+        workspace_id:
+          type: string
+          format: uuid
+        workspace_slug:
+          type: string
+        workspace_name:
+          type: string
+        role:
+          $ref: '#/components/schemas/Role'
+    Settings:
+      type: object
+      required: [speed_kmh, detour_factor, live_within_s, stale_after_s, basemap, reference_prefix]
+      properties:
+        speed_kmh:
+          type: number
+          description: Average speed for straight-line ETAs.
+        detour_factor:
+          type: number
+          description: Multiplier applied to great-circle distance.
+        live_within_s:
+          type: integer
+          description: A position at most this old is `live`.
+        stale_after_s:
+          type: integer
+          description: A position older than this is `stale` and is not used for ranking or planning.
+        basemap:
+          type: string
+          enum: [openfreemap, schematic]
+        reference_prefix:
+          type: string
+          description: Prefix of generated order references.
+    Workspace:
+      type: object
+      required: [id, slug, name, timezone, is_demo, settings]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+        timezone:
+          type: string
+          description: IANA timezone, for example `Australia/Melbourne`.
+        is_demo:
+          type: boolean
+        settings:
+          $ref: '#/components/schemas/Settings'
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+        password:
+          type: string
+        workspace:
+          type: string
+          description: Workspace slug, when the user belongs to several. Not a member returns 403.
+        client:
+          type: string
+          description: '`mobile` creates a Bearer session; any other value or none (the web client sends `web`) creates a cookie session.'
+          examples: [web, mobile]
+    LoginResponse:
+      type: object
+      required: [principal, workspace, memberships, expires_at]
+      properties:
+        principal:
+          $ref: '#/components/schemas/Principal'
+        workspace:
+          $ref: '#/components/schemas/Workspace'
+        memberships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Membership'
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        csrf_token:
+          type: string
+          description: Cookie sessions only. Send as `X-CSRF-Token` on unsafe requests.
+        token:
+          type: string
+          description: 'Bearer sessions (`client: mobile`) only. Send as `Authorization: Bearer <token>`.'
+    Me:
+      type: object
+      required: [principal, workspace, memberships, demo_mode]
+      properties:
+        principal:
+          $ref: '#/components/schemas/Principal'
+        workspace:
+          $ref: '#/components/schemas/Workspace'
+        memberships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Membership'
+        csrf_token:
+          type: string
+          description: Cookie sessions only.
+        demo_mode:
+          type: boolean
+    # ---- orders ----
+    Place:
+      type: object
+      required: [label, lat, lng]
+      properties:
+        label:
+          type: string
+        lat:
+          type: number
+        lng:
+          type: number
+    PlaceInput:
+      type: object
+      additionalProperties: false
+      description: |
+        Drop-off. `label`: 3–120 bytes after trimming. Coordinates must be finite, not swapped, not
+        0,0, and inside the Greater Melbourne box (lat −38.55 to −37.40, lng 144.40 to 145.65).
+        Stored rounded to 6 decimals.
+      required: [label, lat, lng]
+      properties:
+        label:
+          type: string
+          minLength: 3
+          maxLength: 120
+        lat:
+          type: number
+          minimum: -38.55
+          maximum: -37.4
+        lng:
+          type: number
+          minimum: 144.4
+          maximum: 145.65
+    Window:
+      type: object
+      description: Delivery window. Service must start inside it.
+      required: [start, end]
+      properties:
+        start:
+          $ref: '#/components/schemas/Timestamp'
+        end:
+          $ref: '#/components/schemas/Timestamp'
+    WindowInput:
+      type: object
+      additionalProperties: false
+      description: |
+        `end` must be after `start`; length 15 minutes to 12 hours; `end` must be in the future;
+        `start` at most 14 days ahead.
+      required: [start, end]
+      properties:
+        start:
+          $ref: '#/components/schemas/Timestamp'
+        end:
+          $ref: '#/components/schemas/Timestamp'
+    ZoneRef:
+      type: object
+      required: [id, code, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+    DriverRef:
+      type: object
+      required: [id, display_name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+    Order:
+      type: object
+      required: [id, reference, status, priority, dropoff, zone, window, service_minutes, notes, recipient_placeholder,
+        assigned_driver, attempt, version, failure_reason, failure_note, cancel_reason, arrived_at, delivered_at,
+        failed_at, cancelled_at, created_at, updated_at, on_time]
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+          pattern: '^[A-Z0-9-]{3,24}$'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        dropoff:
+          $ref: '#/components/schemas/Place'
+        zone:
+          description: Zone containing the drop-off, or null.
+          anyOf:
+            - $ref: '#/components/schemas/ZoneRef'
+            - type: 'null'
+        window:
+          $ref: '#/components/schemas/Window'
+        service_minutes:
+          type: integer
+          minimum: 1
+          maximum: 120
+        notes:
+          type: string
+        recipient_placeholder:
+          type: string
+        assigned_driver:
+          anyOf:
+            - $ref: '#/components/schemas/DriverRef'
+            - type: 'null'
+        attempt:
+          type: integer
+          minimum: 1
+          description: Delivery attempt number; requeue increments it.
+        version:
+          type: integer
+          description: Optimistic-concurrency version; pass it as `expected_version`.
+        failure_reason:
+          anyOf:
+            - $ref: '#/components/schemas/FailureReason'
+            - type: 'null'
+        failure_note:
+          type: [string, 'null']
+        cancel_reason:
+          anyOf:
+            - $ref: '#/components/schemas/CancelReason'
+            - type: 'null'
+        arrived_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        delivered_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        failed_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        cancelled_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+        on_time:
+          type: [boolean, 'null']
+          description: Null unless delivered. True when delivered within the window, both ends inclusive.
+    OrderPage:
+      type: object
+      required: [items, total, page, page_size, head_seq]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        total:
+          type: integer
+          description: Number of orders matching the filters.
+        page:
+          type: integer
+        page_size:
+          type: integer
+        head_seq:
+          type: integer
+          format: int64
+          description: Newest realtime sequence of the workspace.
+    OrderCreateRequest:
+      type: object
+      additionalProperties: false
+      description: A `null` value is treated like an omitted field.
+      required: [dropoff, window]
+      properties:
+        reference:
+          type: string
+          description: |
+            Optional. Trimmed and upper-cased, then must be 3–24 characters of `A-Z`, `0-9` and `-`,
+            and unused in the workspace. Omitted or blank: generated as `<reference_prefix>-<n>`.
+        priority:
+          $ref: '#/components/schemas/Priority'
+        dropoff:
+          $ref: '#/components/schemas/PlaceInput'
+        window:
+          $ref: '#/components/schemas/WindowInput'
+        service_minutes:
+          type: integer
+          minimum: 1
+          maximum: 120
+          default: 5
+        notes:
+          type: string
+          maxLength: 1000
+          description: Stored trimmed.
+        recipient_placeholder:
+          type: string
+          maxLength: 80
+          description: Stored trimmed. Use placeholders, not real personal data.
+        expected_version:
+          type: integer
+          description: Accepted and ignored on create.
+    OrderUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        Only the fields present change. A `null` value is treated like an omitted field. Field
+        rules are the same as for create.
+      required: [expected_version]
+      properties:
+        expected_version:
+          type: integer
+          description: The `version` the change is based on.
+        reference:
+          type: string
+          description: Must be omitted (or null). A value returns 422; references are immutable.
+        priority:
+          $ref: '#/components/schemas/Priority'
+        dropoff:
+          $ref: '#/components/schemas/PlaceInput'
+        window:
+          $ref: '#/components/schemas/WindowInput'
+        service_minutes:
+          type: integer
+          minimum: 1
+          maximum: 120
+        notes:
+          type: string
+          maxLength: 1000
+        recipient_placeholder:
+          type: string
+          maxLength: 80
+    AssignRequest:
+      type: object
+      additionalProperties: false
+      required: [driver_id, expected_version]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        expected_version:
+          type: integer
+        reason:
+          type: string
+          maxLength: 300
+          description: Trimmed. Required when reassigning an en-route order.
+    VersionedRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version:
+          type: integer
+        reason:
+          type: string
+          description: Optional free-text reason, recorded on the timeline.
+        note:
+          type: string
+          maxLength: 500
+          description: Optional note, recorded on the timeline (trimmed).
+    CancelRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, reason]
+      properties:
+        expected_version:
+          type: integer
+        reason:
+          $ref: '#/components/schemas/CancelReason'
+        note:
+          type: string
+          maxLength: 500
+          description: Required when `reason` is `other`.
+    TimelineEntry:
+      type: object
+      required: [id, kind, from_status, to_status, reason, note, actor_name, actor_role, driver_name, source,
+        client_event_id, occurred_at, recorded_at, order_version]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          description: |
+            One of `created`, `edited`, `assigned`, `reassigned`, `unassigned`, `requeued`,
+            `cancelled`, `transition` (driver status change) or `conflict_applied`.
+        from_status:
+          anyOf:
+            - $ref: '#/components/schemas/OrderStatus'
+            - type: 'null'
+        to_status:
+          anyOf:
+            - $ref: '#/components/schemas/OrderStatus'
+            - type: 'null'
+        reason:
+          type: [string, 'null']
+        note:
+          type: [string, 'null']
+        actor_name:
+          type: [string, 'null']
+        actor_role:
+          type: string
+        driver_name:
+          type: [string, 'null']
+        source:
+          type: string
+          enum: [dashboard, driver_app, driver_web, system, simulator]
+        client_event_id:
+          type: [string, 'null']
+          description: Set for driver-originated changes.
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+        order_version:
+          type: integer
+    AssignmentEntry:
+      type: object
+      required: [driver_id, driver_name, assigned_by, assigned_at, ended_at, end_reason, order_version]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        driver_name:
+          type: string
+        assigned_by:
+          type: [string, 'null']
+          description: Display name of the assigning user.
+        assigned_at:
+          $ref: '#/components/schemas/Timestamp'
+        ended_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        end_reason:
+          type: [string, 'null']
+          description: |
+            For example `reassigned`, `unassigned`, `cancelled`, `delivered`, `failed` or
+            `conflict_resolution`.
+        order_version:
+          type: integer
+    Proof:
+      type: object
+      required: [id, kind, content_type, size_bytes, sha256, uploaded_by, created_at, url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [photo, signature]
+        content_type:
+          type: string
+          enum: [image/png, image/jpeg]
+        size_bytes:
+          type: integer
+        sha256:
+          type: string
+          description: Hex SHA-256 of the image bytes.
+        uploaded_by:
+          type: [string, 'null']
+          description: Display name of the uploader. Null in a replayed upload response.
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        url:
+          type: string
+          description: '`/api/v1/orders/{id}/proofs/{proofId}`.'
+    AuditEntry:
+      type: object
+      required: [id, action, entity_type, entity_id, summary, actor_name, actor_role, correlation_id, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        action:
+          type: string
+          description: |
+            For example `auth.login`, `order.created`, `order.updated`, `order.assigned`,
+            `order.reassigned`, `order.unassigned`, `order.requeued`, `order.cancelled`,
+            `order.transition`, `order.conflict_applied`, `sync.conflict`, `conflict.acknowledged`,
+            `conflict.dismissed`, `shift.started`, `shift.ended`, `driver.availability`,
+            `route.saved`, `settings.updated`, `proof.uploaded`, `simulator.started`,
+            `simulator.stopped`.
+        entity_type:
+          type: string
+        entity_id:
+          type: [string, 'null']
+        summary:
+          type: string
+        actor_name:
+          type: [string, 'null']
+        actor_role:
+          type: [string, 'null']
+        correlation_id:
+          type: [string, 'null']
+          description: The `X-Request-ID` of the request that caused it.
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    AllowedActions:
+      type: object
+      description: What the caller may do now. All false for non-dispatchers.
+      required: [assign, reassign, unassign, cancel, requeue, edit, edit_stop]
+      properties:
+        assign:
+          type: boolean
+        reassign:
+          type: boolean
+        unassign:
+          type: boolean
+        cancel:
+          type: boolean
+        requeue:
+          type: boolean
+        edit:
+          type: boolean
+        edit_stop:
+          type: boolean
+          description: Whether drop-off, window and service time may still change.
+    OrderDetail:
+      type: object
+      required: [order, timeline, assignments, proofs, conflicts, audit, allowed_actions]
+      properties:
+        order:
+          $ref: '#/components/schemas/Order'
+        timeline:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimelineEntry'
+        assignments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssignmentEntry'
+        proofs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Proof'
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Conflict'
+        audit:
+          type: array
+          description: Latest 100 audit entries for this order, newest first.
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+        allowed_actions:
+          $ref: '#/components/schemas/AllowedActions'
+    Eligibility:
+      type: object
+      required: [eligible]
+      properties:
+        eligible:
+          type: boolean
+        code:
+          type: string
+          description: Present when not eligible.
+          enum: [off_duty, on_break, no_shift, shift_ends_before_window, shift_starts_after_window]
+        reason:
+          type: string
+          description: Present when not eligible.
+    Candidate:
+      type: object
+      required: [driver_id, display_name, availability, vehicle_kind, active_orders, distance_m, distance_basis,
+        basis_at, shift, eligibility, rank]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        availability:
+          $ref: '#/components/schemas/Availability'
+        vehicle_kind:
+          type: [string, 'null']
+          enum: [cargo_bike, car, van, null]
+        active_orders:
+          type: integer
+        distance_m:
+          type: [number, 'null']
+          description: Straight-line geodesic distance in metres, or null when unknown.
+        distance_basis:
+          type: string
+          description: |
+            `live_position` (fresh position), `shift_start`, `shift_start_position_stale` (shift
+            start used because the position is stale) or `unknown` (no fresh position and no shift).
+          enum: [live_position, shift_start, shift_start_position_stale, unknown]
+        basis_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        shift:
+          anyOf:
+            - $ref: '#/components/schemas/Shift'
+            - type: 'null'
+        eligibility:
+          $ref: '#/components/schemas/Eligibility'
+        rank:
+          type: integer
+          minimum: 1
+    CandidateList:
+      type: object
+      required: [order_id, metric, candidates]
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        metric:
+          type: string
+          description: Plain-language description of the ranking metric.
+        candidates:
+          type: [array, 'null']
+          description: Null when the workspace has no drivers.
+          items:
+            $ref: '#/components/schemas/Candidate'
+    # ---- drivers ----
+    Vehicle:
+      type: object
+      required: [label, kind, capacity_units]
+      properties:
+        label:
+          type: string
+        kind:
+          type: string
+          enum: [cargo_bike, car, van]
+        capacity_units:
+          type: integer
+    Position:
+      type: object
+      required: [driver_id, lat, lng, recorded_at, accuracy_m, source, age_s, freshness]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        lat:
+          type: number
+        lng:
+          type: number
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+        accuracy_m:
+          type: [number, 'null']
+        source:
+          $ref: '#/components/schemas/LocationMode'
+        age_s:
+          type: integer
+          description: Age in seconds at response time (0 in `driver.locations` realtime batches).
+        freshness:
+          type: string
+          description: |
+            `live` (≤ `live_within_s`), `recent` (≤ `stale_after_s`) or `stale`. Empty string in
+            `driver.locations` realtime batches.
+          enum: [live, recent, stale, '']
+    Workload:
+      type: object
+      required: [active, delivered_today, failed_today]
+      properties:
+        active:
+          type: integer
+        delivered_today:
+          type: integer
+        failed_today:
+          type: integer
+    Shift:
+      type: object
+      required: [id, status, starts_at, ends_at, start_label, start_lat, start_lng, location_mode,
+        location_consent_at, started_at, ended_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [scheduled, active, ended]
+        starts_at:
+          $ref: '#/components/schemas/Timestamp'
+        ends_at:
+          $ref: '#/components/schemas/Timestamp'
+        start_label:
+          type: string
+        start_lat:
+          type: number
+        start_lng:
+          type: number
+        location_mode:
+          anyOf:
+            - $ref: '#/components/schemas/LocationMode'
+            - type: 'null'
+        location_consent_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        started_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        ended_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+    Driver:
+      type: object
+      required: [id, display_name, contact_placeholder, availability, vehicle, has_login, shift, position,
+        workload, app_online]
+      properties:
+        id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        contact_placeholder:
+          type: string
+        availability:
+          $ref: '#/components/schemas/Availability'
+        vehicle:
+          anyOf:
+            - $ref: '#/components/schemas/Vehicle'
+            - type: 'null'
+        has_login:
+          type: boolean
+          description: Whether the driver has a user account.
+        shift:
+          description: Active shift, otherwise the next scheduled shift that has not ended, otherwise null.
+          anyOf:
+            - $ref: '#/components/schemas/Shift'
+            - type: 'null'
+        position:
+          description: Latest position, or null (cleared when the shift ends).
+          anyOf:
+            - $ref: '#/components/schemas/Position'
+            - type: 'null'
+        workload:
+          $ref: '#/components/schemas/Workload'
+        app_online:
+          type: boolean
+          description: Whether the driver's realtime socket is connected (presence).
+    DriverList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: [array, 'null']
+          description: Null when the workspace has no drivers.
+          items:
+            $ref: '#/components/schemas/Driver'
+    SyncLogEntry:
+      type: object
+      required: [device_id, received, applied, duplicates, conflicts, rejected, created_at]
+      properties:
+        device_id:
+          type: string
+        received:
+          type: integer
+        applied:
+          type: integer
+        duplicates:
+          type: integer
+        conflicts:
+          type: integer
+        rejected:
+          type: integer
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    DriverDetail:
+      type: object
+      required: [driver, orders, route, shifts, sync_log]
+      properties:
+        driver:
+          $ref: '#/components/schemas/Driver'
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        route:
+          anyOf:
+            - $ref: '#/components/schemas/RoutePlan'
+            - type: 'null'
+        shifts:
+          type: array
+          description: Last 10 shifts, newest start first.
+          items:
+            $ref: '#/components/schemas/Shift'
+        sync_log:
+          type: array
+          description: Last 20 sync attempts, newest first.
+          items:
+            $ref: '#/components/schemas/SyncLogEntry'
+    AvailabilityRequest:
+      type: object
+      additionalProperties: false
+      required: [availability]
+      properties:
+        availability:
+          $ref: '#/components/schemas/Availability'
+    # ---- board ----
+    Zone:
+      type: object
+      required: [id, code, name, boundary]
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+        boundary:
+          type: object
+          description: GeoJSON Polygon geometry (6 decimals).
+          additionalProperties: true
+    Board:
+      type: object
+      required: [workspace, server_time, head_seq, orders, drivers, zones, conflicts, simulator]
+      properties:
+        workspace:
+          $ref: '#/components/schemas/Workspace'
+        server_time:
+          $ref: '#/components/schemas/Timestamp'
+        head_seq:
+          type: integer
+          format: int64
+          description: Realtime sequence matching this snapshot.
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        drivers:
+          type: [array, 'null']
+          description: Null when the workspace has no drivers.
+          items:
+            $ref: '#/components/schemas/Driver'
+        zones:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+        conflicts:
+          type: array
+          description: Open conflicts.
+          items:
+            $ref: '#/components/schemas/Conflict'
+        simulator:
+          $ref: '#/components/schemas/SimStatus'
+    # ---- routes ----
+    RoutingSource:
+      type: object
+      description: Where distances and durations came from.
+      required: [kind, label, traffic]
+      properties:
+        kind:
+          type: string
+          enum: [straight_line_estimate, osrm_road_network]
+        label:
+          type: string
+          description: Plain-language description of the estimate.
+        speed_kmh:
+          type: number
+          description: Straight-line estimates only.
+        detour_factor:
+          type: number
+          description: Straight-line estimates only.
+        fallback:
+          type: string
+          description: Set when OSRM is configured but failed, so straight-line estimates were used.
+        traffic:
+          type: boolean
+          description: Always false; no source uses live traffic.
+    RoutePlanRoutingSource:
+      type: object
+      description: |
+        Routing source of a saved plan. The save response carries the full `RoutingSource`; the
+        active plan (in driver detail, driver today and `route.updated`) carries only `kind`; plan
+        history carries `kind` plus `stops` and `unassigned` counts.
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [straight_line_estimate, osrm_road_network]
+        label:
+          type: string
+        speed_kmh:
+          type: number
+        detour_factor:
+          type: number
+        fallback:
+          type: string
+        traffic:
+          type: boolean
+        stops:
+          type: integer
+          description: Plan history only.
+        unassigned:
+          type: integer
+          description: Plan history only.
+    RouteStart:
+      type: object
+      required: [label, lat, lng, basis, at, detail]
+      properties:
+        label:
+          type: string
+        lat:
+          type: number
+        lng:
+          type: number
+        basis:
+          type: string
+          description: '`live_position` when the latest position is fresher than `stale_after_s`, otherwise `shift_start`.'
+          enum: [live_position, shift_start]
+        at:
+          $ref: '#/components/schemas/Timestamp'
+        detail:
+          type: string
+    RouteAssumptions:
+      type: object
+      required: [source, open_route, service_rule, window_rule, shift_end, optimality]
+      properties:
+        source:
+          $ref: '#/components/schemas/RoutingSource'
+        open_route:
+          type: boolean
+          description: Always true; routes end at the last stop.
+        service_rule:
+          type: string
+        window_rule:
+          type: string
+        shift_end:
+          $ref: '#/components/schemas/NullableTimestamp'
+        optimality:
+          type: string
+    ScheduledStop:
+      type: object
+      required: [stop_id, reference, label, lat, lng, sequence, leg_distance_m, leg_duration_s, arrive_at,
+        service_start_at, depart_at, wait_s, window_start, window_end, late, late_by_s, past_shift_end]
+      properties:
+        stop_id:
+          type: string
+          format: uuid
+          description: Order id.
+        reference:
+          type: string
+        label:
+          type: string
+        lat:
+          type: number
+        lng:
+          type: number
+        sequence:
+          type: integer
+        leg_distance_m:
+          type: number
+        leg_duration_s:
+          type: number
+        arrive_at:
+          $ref: '#/components/schemas/Timestamp'
+        service_start_at:
+          $ref: '#/components/schemas/Timestamp'
+        depart_at:
+          $ref: '#/components/schemas/Timestamp'
+        wait_s:
+          type: number
+        window_start:
+          $ref: '#/components/schemas/Timestamp'
+        window_end:
+          $ref: '#/components/schemas/Timestamp'
+        late:
+          type: boolean
+        late_by_s:
+          type: number
+        past_shift_end:
+          type: boolean
+    Schedule:
+      type: object
+      required: [stops, total_distance_m, total_duration_s, end_at, late_count, shift_overrun]
+      properties:
+        stops:
+          type: [array, 'null']
+          description: Null when the plan has no stops.
+          items:
+            $ref: '#/components/schemas/ScheduledStop'
+        total_distance_m:
+          type: number
+        total_duration_s:
+          type: number
+        end_at:
+          $ref: '#/components/schemas/Timestamp'
+        late_count:
+          type: integer
+        shift_overrun:
+          type: boolean
+    UnassignedStop:
+      type: object
+      required: [stop_id, reference, code, reason]
+      properties:
+        stop_id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+        code:
+          type: string
+          description: |
+            `window_closed`, `window_unreachable`, `beyond_shift_end`, `infeasible_in_sequence`
+            (proposals) or `left_out` (manual orders and saved plans).
+        reason:
+          type: string
+    PlanSummary:
+      type: object
+      required: [label, served, late, unassigned, total_distance_m, total_duration_s, end_at, shift_overrun]
+      properties:
+        label:
+          type: string
+        served:
+          type: integer
+        late:
+          type: integer
+        unassigned:
+          type: integer
+        total_distance_m:
+          type: number
+        total_duration_s:
+          type: number
+        end_at:
+          $ref: '#/components/schemas/Timestamp'
+        shift_overrun:
+          type: boolean
+    PlanVariant:
+      type: object
+      required: [label, algorithm, schedule, unassigned, summary, order_ids]
+      properties:
+        label:
+          type: string
+        algorithm:
+          type: string
+          description: '`as_assigned` (baseline), `manual`, or the heuristic pipeline, for example `nearest_neighbour+2opt+insertion_repair`.'
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+        unassigned:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnassignedStop'
+        summary:
+          $ref: '#/components/schemas/PlanSummary'
+        steps:
+          type: array
+          description: Proposals only; what each heuristic stage did.
+          items:
+            type: string
+        order_ids:
+          type: [array, 'null']
+          description: Stop order as order ids. Echoes the request for evaluations (null when omitted).
+          items:
+            type: string
+            format: uuid
+    RouteProposal:
+      type: object
+      required: [driver_id, driver_name, start, assumptions, baseline, proposed, distance_delta_m, duration_delta_s,
+        computed_at, stop_count]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        driver_name:
+          type: string
+        start:
+          $ref: '#/components/schemas/RouteStart'
+        assumptions:
+          $ref: '#/components/schemas/RouteAssumptions'
+        baseline:
+          $ref: '#/components/schemas/PlanVariant'
+        proposed:
+          $ref: '#/components/schemas/PlanVariant'
+        distance_delta_m:
+          type: number
+          description: Proposed minus baseline total distance.
+        duration_delta_s:
+          type: number
+          description: Proposed minus baseline total duration.
+        computed_at:
+          $ref: '#/components/schemas/Timestamp'
+        stop_count:
+          type: integer
+    RoutePlan:
+      type: object
+      required: [id, driver_id, version, status, origin, algorithm, routing_source, assumptions, stops, unassigned,
+        comparison, total_distance_m, total_duration_s, start_at, created_by, created_at, stale, stale_reasons]
+      properties:
+        id:
+          type: string
+          format: uuid
+        driver_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+        status:
+          type: string
+          enum: [active, superseded]
+        origin:
+          type: string
+          enum: [proposed, manual]
+        algorithm:
+          type: string
+          enum: [manual, nearest_neighbour+2opt+insertion_repair]
+        routing_source:
+          $ref: '#/components/schemas/RoutePlanRoutingSource'
+        assumptions:
+          description: Null in plan history.
+          anyOf:
+            - $ref: '#/components/schemas/RouteAssumptions'
+            - type: 'null'
+        stops:
+          type: array
+          description: Empty in plan history.
+          items:
+            $ref: '#/components/schemas/ScheduledStop'
+        unassigned:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnassignedStop'
+        comparison:
+          description: Summaries before and after the save. Null in plan history.
+          anyOf:
+            - type: object
+              required: [baseline, saved]
+              properties:
+                baseline:
+                  $ref: '#/components/schemas/PlanSummary'
+                saved:
+                  $ref: '#/components/schemas/PlanSummary'
+            - type: 'null'
+        total_distance_m:
+          type: integer
+        total_duration_s:
+          type: integer
+        start_at:
+          $ref: '#/components/schemas/Timestamp'
+        created_by:
+          type: [string, 'null']
+          description: Display name of the user who saved it.
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        stale:
+          type: boolean
+          description: True when the driver's active stops changed since the plan was saved.
+        stale_reasons:
+          type: array
+          items:
+            type: string
+    RoutePlanList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoutePlan'
+    EvaluateRouteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        order_ids:
+          type: array
+          description: |
+            Active order ids of the driver, in visiting order, each at most once. An en-route or
+            arrived stop must stay first.
+          items:
+            type: string
+            format: uuid
+        start_at:
+          type: [string, 'null']
+          format: date-time
+          description: Plan start. Default now, or the shift start when that is later.
+    SaveRouteRequest:
+      type: object
+      additionalProperties: false
+      required: [order_ids, origin]
+      properties:
+        order_ids:
+          type: array
+          minItems: 1
+          description: Active order ids of the driver, in visiting order, each at most once.
+          items:
+            type: string
+            format: uuid
+        origin:
+          type: string
+          enum: [proposed, manual]
+    # ---- conflicts ----
+    Conflict:
+      type: object
+      required: [id, order_id, order_reference, driver_id, driver_name, client_event_id, attempted_status,
+        server_status, current_status, reason, occurred_at, detected_at, driver_ack_at, driver_note, resolved_at,
+        resolved_by, resolution, can_apply]
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        order_reference:
+          type: string
+        driver_id:
+          type: string
+          format: uuid
+        driver_name:
+          type: string
+        client_event_id:
+          type: string
+        attempted_status:
+          $ref: '#/components/schemas/OrderStatus'
+        server_status:
+          $ref: '#/components/schemas/OrderStatus'
+        current_status:
+          $ref: '#/components/schemas/OrderStatus'
+        reason:
+          type: string
+          enum: [cancelled, reassigned, invalid_transition]
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+        detected_at:
+          $ref: '#/components/schemas/Timestamp'
+        driver_ack_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        driver_note:
+          type: [string, 'null']
+        resolved_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        resolved_by:
+          type: [string, 'null']
+          description: Display name of the resolving dispatcher.
+        resolution:
+          type: [string, 'null']
+          description: '`dismiss` or `apply_driver_action`, followed by a space and the note when one was given.'
+        can_apply:
+          type: boolean
+          description: |
+            True while unresolved, the attempted status is delivered or failed, and the order is
+            now pending, assigned, en route, arrived or cancelled.
+    ConflictList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Conflict'
+    ResolveConflictRequest:
+      type: object
+      additionalProperties: false
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [dismiss, apply_driver_action]
+        note:
+          type: string
+          maxLength: 500
+    AckConflictRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 500
+          description: Optional note for dispatch (trimmed).
+    # ---- reports ----
+    HistoryPage:
+      type: object
+      required: [items, next_before]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+        next_before:
+          type: [integer, 'null']
+          format: int64
+          description: Pass as `before` for the next page; null on the last page.
+    DayStats:
+      type: object
+      required: [date, delivered, failed, cancelled, on_time, on_time_pct]
+      properties:
+        date:
+          type: string
+          description: '`YYYY-MM-DD`; empty string in `totals`.'
+        delivered:
+          type: integer
+        failed:
+          type: integer
+        cancelled:
+          type: integer
+        on_time:
+          type: integer
+        on_time_pct:
+          type: [number, 'null']
+          description: On-time deliveries as a percentage of deliveries; null when none were delivered.
+    DriverStats:
+      type: object
+      required: [driver_id, display_name, delivered, failed, on_time, on_time_pct, shift_minutes,
+        recorded_distance_m, planned_distance_m, fixes]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        delivered:
+          type: integer
+        failed:
+          type: integer
+        on_time:
+          type: integer
+        on_time_pct:
+          type: [number, 'null']
+        shift_minutes:
+          type: integer
+        recorded_distance_m:
+          type: number
+          description: Sum of straight segments between recorded positions (simulated in the demo).
+        planned_distance_m:
+          type: integer
+          description: Total of active saved plans created in the range (estimate, not road distance).
+        fixes:
+          type: integer
+          description: Recorded location fixes in the range.
+    ReasonCount:
+      type: object
+      required: [reason, count]
+      properties:
+        reason:
+          $ref: '#/components/schemas/FailureReason'
+        count:
+          type: integer
+    Report:
+      type: object
+      required: [from, to, timezone, totals, by_day, by_driver, failure_reasons, conflicts, definitions, generated_at]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        timezone:
+          type: string
+        totals:
+          $ref: '#/components/schemas/DayStats'
+        by_day:
+          type: array
+          items:
+            $ref: '#/components/schemas/DayStats'
+        by_driver:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriverStats'
+        failure_reasons:
+          type: array
+          description: Failure reasons with a non-zero count.
+          items:
+            $ref: '#/components/schemas/ReasonCount'
+        conflicts:
+          type: integer
+          description: Conflicts detected in the range.
+        definitions:
+          type: object
+          description: Definitions of `on_time`, `day`, `recorded_distance`, `planned_distance` and `shift_minutes`.
+          additionalProperties:
+            type: string
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+    # ---- notifications ----
+    NotificationLogEntry:
+      type: object
+      required: [id, recipient, kind, title, channel, status, attempts, last_error, created_at, delivered_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        recipient:
+          type: string
+          description: Recipient display name.
+        kind:
+          type: string
+          description: '`assignment`, `unassignment`, `unassigned` or `cancelled`.'
+        title:
+          type: string
+        channel:
+          type: string
+          examples: [simulated_push]
+        status:
+          type: string
+          enum: [queued, delivered, failed]
+        attempts:
+          type: integer
+          description: At most 5; retries back off exponentially.
+        last_error:
+          type: [string, 'null']
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        delivered_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+    NotificationLog:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NotificationLogEntry'
+    DriverNotification:
+      type: object
+      required: [id, kind, title, body, order_id, created_at, read_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+        title:
+          type: string
+        body:
+          type: string
+        order_id:
+          type: [string, 'null']
+          format: uuid
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        read_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+    DriverNotificationList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriverNotification'
+    # ---- settings ----
+    SettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Only the fields present change. A `null` value is treated like an omitted field.
+      properties:
+        speed_kmh:
+          type: number
+          minimum: 5
+          maximum: 80
+        detour_factor:
+          type: number
+          minimum: 1
+          maximum: 2
+        stale_after_s:
+          type: integer
+          minimum: 30
+          maximum: 900
+        basemap:
+          type: string
+          enum: [openfreemap, schematic]
+    # ---- simulator ----
+    SimConfig:
+      type: object
+      additionalProperties: false
+      description: Simulator settings. An omitted field or 0 takes the default; other values must be in range.
+      properties:
+        speed_multiplier:
+          type: number
+          description: Multiplier on the simulated 30 km/h. 0 means the default 4; otherwise 1–20.
+          default: 4
+          anyOf:
+            - const: 0
+            - minimum: 1
+              maximum: 20
+        interval_ms:
+          type: integer
+          description: Tick interval. 0 means the default 2000; otherwise 1000–10000.
+          default: 2000
+          anyOf:
+            - const: 0
+            - minimum: 1000
+              maximum: 10000
+        chaos:
+          type: boolean
+          default: false
+          description: Occasionally resend the previous fix or send a late fix.
+        duration_min:
+          type: integer
+          description: Run length in minutes. 0 means the default 30; otherwise 1–30.
+          default: 30
+          anyOf:
+            - const: 0
+            - minimum: 1
+              maximum: 30
+    SimConfigState:
+      type: object
+      description: Settings of the current or last run, with defaults applied. All zero when no run has started.
+      required: [speed_multiplier, interval_ms, chaos, duration_min]
+      properties:
+        speed_multiplier:
+          type: number
+        interval_ms:
+          type: integer
+        chaos:
+          type: boolean
+        duration_min:
+          type: integer
+    SimDriverState:
+      type: object
+      required: [driver_id, name, distance_to_target_m, state, last_sent_at]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        target_reference:
+          type: string
+          description: Omitted when the driver has no open stop.
+        distance_to_target_m:
+          type: number
+        state:
+          type: string
+          enum: [moving, at_stop, idle]
+        last_sent_at:
+          $ref: '#/components/schemas/Timestamp'
+    SimStatus:
+      type: object
+      required: [running, started_at, stops_at, config, sent, accepted, duplicates_sent, out_of_order_sent,
+        ignored_by_projection, errors, drivers, label]
+      properties:
+        running:
+          type: boolean
+        started_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        stops_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        config:
+          $ref: '#/components/schemas/SimConfigState'
+        sent:
+          type: integer
+        accepted:
+          type: integer
+        duplicates_sent:
+          type: integer
+        out_of_order_sent:
+          type: integer
+        ignored_by_projection:
+          type: integer
+        errors:
+          type: integer
+        last_error:
+          type: string
+        drivers:
+          type: array
+          items:
+            $ref: '#/components/schemas/SimDriverState'
+        label:
+          type: string
+          description: States that positions are simulated.
+    # ---- driver app ----
+    DriverOrder:
+      type: object
+      description: The driver's view of an order. Notes and recipient are empty unless the order is assigned to the caller.
+      required: [id, reference, status, priority, dropoff, window, service_minutes, notes, recipient_placeholder,
+        version, assigned_to_you, next_statuses, failure_reason, delivered_at, proof_count]
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        dropoff:
+          $ref: '#/components/schemas/Place'
+        window:
+          $ref: '#/components/schemas/Window'
+        service_minutes:
+          type: integer
+        notes:
+          type: string
+        recipient_placeholder:
+          type: string
+        version:
+          type: integer
+        assigned_to_you:
+          type: boolean
+        next_statuses:
+          type: array
+          description: Statuses the caller may move the order to now (empty unless assigned to the caller).
+          items:
+            $ref: '#/components/schemas/OrderStatus'
+        failure_reason:
+          anyOf:
+            - $ref: '#/components/schemas/FailureReason'
+            - type: 'null'
+        delivered_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        proof_count:
+          type: integer
+          description: Number of proofs (always 0 inside sync results).
+    DriverToday:
+      type: object
+      required: [driver, workspace, shift, orders, route, conflicts, failure_reasons, server_time, head_seq]
+      properties:
+        driver:
+          $ref: '#/components/schemas/Driver'
+        workspace:
+          $ref: '#/components/schemas/Workspace'
+        shift:
+          anyOf:
+            - $ref: '#/components/schemas/Shift'
+            - type: 'null'
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriverOrder'
+        route:
+          anyOf:
+            - $ref: '#/components/schemas/RoutePlan'
+            - type: 'null'
+        conflicts:
+          type: array
+          description: The caller's open conflicts not yet acknowledged.
+          items:
+            $ref: '#/components/schemas/Conflict'
+        failure_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/FailureReason'
+        server_time:
+          $ref: '#/components/schemas/Timestamp'
+        head_seq:
+          type: integer
+          format: int64
+    StartShiftRequest:
+      type: object
+      additionalProperties: false
+      required: [location_mode, consent]
+      properties:
+        location_mode:
+          $ref: '#/components/schemas/LocationMode'
+        consent:
+          type: boolean
+          description: Must be true (explicit consent to location sharing during the shift).
+    SyncEvent:
+      type: object
+      additionalProperties: false
+      required: [client_event_id, order_id, to_status, occurred_at]
+      properties:
+        client_event_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{8,64}$'
+          description: Idempotency key, unique per workspace.
+        order_id:
+          type: string
+          format: uuid
+        to_status:
+          $ref: '#/components/schemas/OrderStatus'
+        reason:
+          type: string
+          description: |
+            Trimmed. Required when `to_status` is `failed`, and must then be a `FailureReason`.
+            For other statuses it is free text recorded on the timeline.
+          examples: [recipient_unavailable]
+        note:
+          type: string
+          maxLength: 500
+          description: Trimmed. Required when `to_status` is `failed` and `reason` is `other`.
+        occurred_at:
+          type: string
+          format: date-time
+          description: When the driver acted. At most 5 minutes ahead of server time and at most 48 hours old.
+        base_version:
+          type: integer
+          description: The order version the client saw. Accepted; the server does not use it.
+        confirmation:
+          description: |
+            Optional JSON, at most 2048 bytes. An object with a non-empty `method` (and optional
+            `name`) adds "Confirmation: <method> (<name>)" to the timeline note.
+          type: [object, 'null']
+          properties:
+            method:
+              type: string
+            name:
+              type: string
+    SyncRequest:
+      type: object
+      additionalProperties: false
+      required: [device_id, events]
+      properties:
+        device_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{8,64}$'
+        source:
+          type: string
+          description: |
+            Recorded on the timeline: `driver_app`, `driver_web` or `simulator`. Any other value
+            (or none) becomes `driver_web`.
+          examples: [driver_app]
+        events:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Applied in order.
+          items:
+            $ref: '#/components/schemas/SyncEvent'
+    SyncConflictInfo:
+      type: object
+      required: [id, reason, message, server_status]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Conflict id.
+        reason:
+          type: string
+          enum: [cancelled, reassigned, invalid_transition]
+        message:
+          type: string
+        server_status:
+          $ref: '#/components/schemas/OrderStatus'
+    SyncResult:
+      type: object
+      required: [client_event_id, outcome]
+      properties:
+        client_event_id:
+          type: string
+        outcome:
+          type: string
+          enum: [applied, duplicate, conflict, rejected, retry]
+        order:
+          $ref: '#/components/schemas/DriverOrder'
+        conflict:
+          $ref: '#/components/schemas/SyncConflictInfo'
+        error:
+          $ref: '#/components/schemas/ResultError'
+        noop:
+          type: boolean
+          description: Present (true) when the order was already in `to_status`.
+        original_outcome:
+          type: string
+          description: On `duplicate`, the outcome stored the first time.
+          enum: [applied, conflict, rejected]
+    SyncResponse:
+      type: object
+      required: [results, applied, duplicates, conflicts, rejected, retry, server_time]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncResult'
+        applied:
+          type: integer
+        duplicates:
+          type: integer
+        conflicts:
+          type: integer
+        rejected:
+          type: integer
+        retry:
+          type: integer
+        server_time:
+          $ref: '#/components/schemas/Timestamp'
+    LocationEvent:
+      type: object
+      additionalProperties: false
+      description: |
+        One position fix. Fixes that break a rule are listed in `rejected` with a code:
+        `invalid_event_id` (not a UUID), `invalid_coordinate` (same rules as drop-off coordinates),
+        `future_timestamp` (more than 30 s ahead), `outside_shift` (more than 5 s before the shift
+        started, or older than one hour). Out-of-range optional values are dropped (stored as null).
+      required: [event_id, recorded_at, lat, lng]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Unique per driver; a repeat is counted as a duplicate.
+        recorded_at:
+          type: string
+          format: date-time
+        lat:
+          type: number
+        lng:
+          type: number
+        accuracy_m:
+          type: [number, 'null']
+          description: 0–10000, otherwise dropped.
+        speed_mps:
+          type: [number, 'null']
+          description: 0–70, otherwise dropped.
+        heading_deg:
+          type: [number, 'null']
+          description: 0 to under 360, otherwise dropped.
+    LocationBatchRequest:
+      type: object
+      additionalProperties: false
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/LocationEvent'
+    LocationRejection:
+      type: object
+      required: [event_id, code, message]
+      properties:
+        event_id:
+          type: string
+        code:
+          type: string
+          enum: [invalid_event_id, invalid_coordinate, future_timestamp, outside_shift]
+        message:
+          type: string
+    LocationResult:
+      type: object
+      required: [received, accepted, duplicates, rejected, projection_updated, out_of_order, source]
+      properties:
+        received:
+          type: integer
+        accepted:
+          type: integer
+          description: Newly stored fixes.
+        duplicates:
+          type: integer
+          description: Fixes whose `event_id` was already stored.
+        rejected:
+          type: array
+          items:
+            $ref: '#/components/schemas/LocationRejection'
+        projection_updated:
+          type: boolean
+          description: Whether the newest accepted fix moved the driver's current position.
+        out_of_order:
+          type: integer
+          description: 1 when the newest accepted fix was older than the stored position, else 0.
+        source:
+          $ref: '#/components/schemas/LocationMode'
+    ProofUploadForm:
+      type: object
+      required: [file, kind, client_event_id]
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          description: PNG or JPEG image, at most `MAX_PROOF_BYTES`.
+        kind:
+          type: string
+          enum: [photo, signature]
+        client_event_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{8,64}$'
+          description: Idempotency key for the upload.
+    ProofUploadResponse:
+      type: object
+      required: [proof, created]
+      properties:
+        proof:
+          $ref: '#/components/schemas/Proof'
+        created:
+          type: boolean
+          description: False for a replay of an earlier upload with the same `client_event_id`.
