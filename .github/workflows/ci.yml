@@ -94,6 +94,8 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
       STORAGE_DIR: /tmp/dispatch-objects
       DISPATCH_ADDR: 127.0.0.1:8088
+      # The suite signs in about 15 times in under a minute from one address.
+      LOGIN_BURST: "50"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

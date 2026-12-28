@@ -33,6 +33,7 @@ What was verified locally:
 | `DEMO_MODE` | `true` | `false`: disables seeding, the simulator, demo reset and the demo account list on the login page |
 | `SESSION_TTL` | `12h` | Per policy |
 | `MAX_PROOF_BYTES` | 2 MiB | At most 2 MiB (database limit) |
+| `LOGIN_BURST` | 10 | Sign-in attempts allowed at once per IP and per email, refilling at one every 6 s. The CI end-to-end job raises it because the whole suite signs in from one address |
 | `STORAGE_DIR` | `./data/objects` | A persistent volume |
 | `WEB_DIST_DIR` | empty | `/app/web` in the image |
 | `OSRM_URL`, `OSRM_TIMEOUT` | empty, `3s` | Only an OSRM server you run or are licensed to use |

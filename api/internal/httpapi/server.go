@@ -38,9 +38,13 @@ type Server struct {
 }
 
 func NewServer(svc *app.Service, hub *realtime.Hub, cfg config.Config, log *slog.Logger) *Server {
+	loginBurst := cfg.LoginBurst
+	if loginBurst <= 0 {
+		loginBurst = 10
+	}
 	return &Server{
 		svc: svc, hub: hub, cfg: cfg, log: log, shutdown: make(chan struct{}),
-		loginLimiter:    newLimiter(rate.Every(6*time.Second), 10),
+		loginLimiter:    newLimiter(rate.Every(6*time.Second), loginBurst),
 		apiLimiter:      newLimiter(rate.Limit(30), 120),
 		locationLimiter: newLimiter(rate.Limit(4), 40),
 	}

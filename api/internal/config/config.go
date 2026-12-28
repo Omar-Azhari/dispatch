@@ -20,6 +20,7 @@ type Config struct {
 	SessionTTL        time.Duration
 	StorageDir        string
 	MaxProofBytes     int64
+	LoginBurst        int    // sign-in attempts allowed at once per IP and per email; refills at one per 6 s
 	WebDistDir        string // optional: serve the built web app from this directory
 	OSRMURL           string // optional road routing adapter; empty means straight-line estimates
 	OSRMTimeout       time.Duration
@@ -41,6 +42,7 @@ func Load() (Config, error) {
 		SessionTTL:        envDuration("SESSION_TTL", 12*time.Hour),
 		StorageDir:        env("STORAGE_DIR", "./data/objects"),
 		MaxProofBytes:     int64(envInt("MAX_PROOF_BYTES", 2*1024*1024)),
+		LoginBurst:        envInt("LOGIN_BURST", 10),
 		WebDistDir:        env("WEB_DIST_DIR", ""),
 		OSRMURL:           env("OSRM_URL", ""),
 		OSRMTimeout:       envDuration("OSRM_TIMEOUT", 3*time.Second),
@@ -55,6 +57,9 @@ func Load() (Config, error) {
 	// The database caps proof_attachments.size_bytes at 2 MiB; keep the setting inside that.
 	if c.MaxProofBytes <= 0 || c.MaxProofBytes > 2*1024*1024 {
 		return c, fmt.Errorf("MAX_PROOF_BYTES must be between 1 and 2097152")
+	}
+	if c.LoginBurst < 1 || c.LoginBurst > 1000 {
+		return c, fmt.Errorf("LOGIN_BURST must be between 1 and 1000")
 	}
 	if c.PushFailureRate < 0 || c.PushFailureRate > 1 {
 		return c, fmt.Errorf("SIM_PUSH_FAILURE_RATE must be between 0 and 1")
