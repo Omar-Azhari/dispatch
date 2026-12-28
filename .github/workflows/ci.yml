@@ -92,7 +92,7 @@ jobs:
     env:
       DATABASE_URL: postgres://dispatch:ci_only_password@127.0.0.1:5432/dispatch?sslmode=disable
       REDIS_URL: redis://127.0.0.1:6379/0
-      STORAGE_DIR: ${{ runner.temp }}/objects
+      STORAGE_DIR: /tmp/dispatch-objects
       DISPATCH_ADDR: 127.0.0.1:8088
     steps:
       - uses: actions/checkout@v4
